@@ -10,6 +10,7 @@
 #include <CLI/CLI.hpp>
 #include <fmt/format.h>
 #include "write_commands.hpp"
+#include "isp_session.hpp"
 
 #include "mstar/flash/flash_table.hpp"
 #include "mstar/flash/spi_nand.hpp"
@@ -75,7 +76,7 @@ int runList() {
 }
 
 int runProbe(const std::string& serial, uint8_t ispAddress, uint32_t i2cClockHz,
-             bool stayInIsp, bool traceI2c) {
+             bool stayInIsp, bool traceI2c, bool serdbInit) {
 #ifdef MSTAR_ENABLE_FTDI
     mstar::ProgrammerSelector selector;
     if (!serial.empty()) {
@@ -99,7 +100,7 @@ int runProbe(const std::string& serial, uint8_t ispAddress, uint32_t i2cClockHz,
 
     mstar::MstarIsp isp(bus, ispAddress);
 
-    if (auto result = isp.enter(); !result) {
+    if (auto result = mstar::app::enterIsp(isp, serdbInit); !result) {
         fmt::println("  ISP activation: FAILED ({})", result.error().message);
         return 1;
     }
@@ -153,6 +154,7 @@ int runProbe(const std::string& serial, uint8_t ispAddress, uint32_t i2cClockHz,
     (void)i2cClockHz;
     (void)traceI2c;
     (void)stayInIsp;
+    (void)serdbInit;
     fmt::println("No programmer backends are enabled in this build.");
     return 1;
 #endif
@@ -167,7 +169,9 @@ int runRead(
     uint64_t size,
     bool stayInIsp,
     bool fillOnEccError,
-    bool traceI2c
+    bool traceI2c,
+    bool serdbInit,
+    uint32_t identifyAttempts
 ) {
 #ifdef MSTAR_ENABLE_FTDI
     mstar::ProgrammerSelector selector;
@@ -188,7 +192,7 @@ int runRead(
     }
 
     mstar::MstarIsp isp(bus, ispAddress);
-    if (auto result = isp.enter(); !result) {
+    if (auto result = mstar::app::enterIsp(isp, serdbInit); !result) {
         fmt::println(stderr, "Failed to enter MStar ISP mode: {}", result.error().message);
         return 1;
     }
@@ -219,7 +223,7 @@ int runRead(
         return restored;
     };
 
-    auto part = nand.identify();
+    auto part = mstar::app::identifyFlash(nand, isp, serdbInit, identifyAttempts, false);
     if (!part) {
         fmt::println(stderr, "Failed to identify flash: {}", part.error().message);
         maybeLeaveIsp();
@@ -362,6 +366,8 @@ int runRead(
     (void)size;
     (void)stayInIsp;
     (void)fillOnEccError;
+    (void)serdbInit;
+    (void)identifyAttempts;
     fmt::println("No programmer backends are enabled in this build.");
     return 1;
 #endif
@@ -426,6 +432,7 @@ int main(int argc, char** argv) {
     static uint32_t i2cClockHz = 100000;
     static bool probeStayInIsp = false;
     static bool probeTraceI2c = false;
+    static bool probeSerdbInit = false;
     probe->add_flag("--trace-i2c", probeTraceI2c, "Trace I2C transactions to stderr");
     probe->add_option("--serial", serial, "Select programmer by serial number");
     probe->add_option("--i2c-address", ispAddress, "MStar ISP I2C address")->default_val(0x49);
@@ -434,9 +441,11 @@ int main(int argc, char** argv) {
         "--stay-in-isp", probeStayInIsp,
         "Don't release the target when done; keeps it halted so a following "
         "probe/read doesn't have to re-win the SPI bus from a running SoC");
+    probe->add_flag("--serdb-init", probeSerdbInit,
+        "EXPERIMENTAL: unlock the SoC debug port (SERDB sequence at I2C 0x59) before ISP activation");
     probe->callback([] {
         std::exit(runProbe(serial, static_cast<uint8_t>(ispAddress), i2cClockHz,
-                           probeStayInIsp, probeTraceI2c));
+                           probeStayInIsp, probeTraceI2c, probeSerdbInit));
     });
 
     auto* read = app.add_subcommand("read", "Read part or all of the flash's main area to a file");
@@ -449,6 +458,8 @@ int main(int argc, char** argv) {
     static bool readStayInIsp = false;
     static bool readFillOnEccError = false;
     static bool readTraceI2c = false;
+    static bool readSerdbInit = false;
+    static uint32_t readIdentifyAttempts = 3;
     read->add_flag("--trace-i2c", readTraceI2c,
         "Trace I2C transactions to stderr (large buffers summarized)");
     read->add_option("output", readOutputPath, "Output file path")->required();
@@ -466,10 +477,16 @@ int main(int argc, char** argv) {
         "--stay-in-isp", readStayInIsp,
         "Don't release the target when done; keeps it halted so a following "
         "probe/read doesn't have to re-win the SPI bus from a running SoC");
+    read->add_flag("--serdb-init", readSerdbInit,
+        "EXPERIMENTAL: unlock the SoC debug port (SERDB sequence at I2C 0x59) before ISP activation");
+    read->add_option("--identify-attempts", readIdentifyAttempts,
+        "Flash identification tries, re-entering ISP between them (1 disables retry)")
+        ->default_val(3)->check(CLI::Range(1, 20));
     read->callback([] {
         std::exit(runRead(
             readSerial, static_cast<uint8_t>(readIspAddress), readI2cClockHz, readOutputPath,
-            readOffset, readSize, readStayInIsp, readFillOnEccError, readTraceI2c));
+            readOffset, readSize, readStayInIsp, readFillOnEccError, readTraceI2c,
+            readSerdbInit, readIdentifyAttempts));
     });
 
     auto* i2cTest = app.add_subcommand(

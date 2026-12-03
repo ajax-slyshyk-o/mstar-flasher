@@ -106,6 +106,8 @@ Result<FtdiI2c> FtdiI2c::open(const ProgrammerSelector& selector) {
         auto& m = *impl->model;
         const auto& s = impl->scenario;
         if (s == "write-gv") m.select(NandEccProfile::W25n01gv);
+        if (s == "write-flaky-id") m.garbageIds = 2;   // recovers on the 3rd identification
+        if (s == "write-dead-id") m.garbageIds = 1000; // never recovers
         if (s == "write-bad-first") m.mark(0);
         if (s == "write-bad-second") m.mark(0, 1);
         if (s == "write-config-bad-later") m.mark(4);

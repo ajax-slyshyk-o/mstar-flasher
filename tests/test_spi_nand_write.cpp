@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include "mstar/flash/identify_retry.hpp"
 #include "mstar/flash/spi_nand.hpp"
 #include "nand_model.hpp"
 
@@ -353,4 +354,100 @@ TEST_CASE("Raw-read recovery retains the original disabled ECC setting", "[nand_
     bus.failRawRestore = false;
     REQUIRE(nand.restoreReadConfiguration());
     CHECK(bus.config == 0);
+}
+
+namespace {
+struct RetryFixture {
+    NandModel bus;
+    SpiNand nand{bus};
+    unsigned reenters = 0;
+    std::vector<std::string> logs;
+    bool reenterFails = false;
+    IdentifyPolicy policy;
+    RetryFixture() {
+        policy.delay = std::chrono::milliseconds(0);
+        policy.log = [this](const std::string& line) { logs.push_back(line); };
+    }
+    Result<FlashPart> run() {
+        return identifyWithRetry(nand, [this]() -> Result<void> {
+            ++reenters;
+            if (reenterFails) return std::unexpected(Error{ErrorCode::I2cNack, "no ACK"});
+            return {};
+        }, policy);
+    }
+};
+bool onlyReadOnlyCommands(const NandModel& bus) {
+    return std::all_of(bus.commands.begin(), bus.commands.end(),
+        [](const auto& c) { return c[0] == 0xFF || c[0] == 0x9F || c[0] == 0x0F; });
+}
+}
+
+TEST_CASE("Identification retries through noisy JEDEC reads", "[identify_retry]") {
+    RetryFixture f;
+    f.policy.attempts = 3;
+    f.policy.confirm = true;
+    f.bus.garbageIds = 2;
+    auto part = f.run();
+    REQUIRE(part);
+    CHECK(part->model == f.bus.part.model);
+    CHECK(f.reenters == 2);
+    CHECK(f.logs.size() == 2);
+    CHECK(onlyReadOnlyCommands(f.bus));
+    CHECK(f.bus.erases == 0);
+    CHECK(f.bus.programs == 0);
+}
+
+TEST_CASE("Identification gives up after the configured attempts", "[identify_retry]") {
+    RetryFixture f;
+    f.policy.attempts = 3;
+    f.bus.garbageIds = 100;
+    auto part = f.run();
+    REQUIRE_FALSE(part);
+    CHECK(part.error().code == ErrorCode::FlashUnknown);
+    CHECK(part.error().message.find("after 3 attempts") != std::string::npos);
+    CHECK(f.reenters == 2);
+    CHECK(onlyReadOnlyCommands(f.bus));
+}
+
+TEST_CASE("One attempt means no retry and an unchanged message", "[identify_retry]") {
+    RetryFixture f;
+    f.policy.attempts = 1;
+    f.bus.garbageIds = 1;
+    auto part = f.run();
+    REQUIRE_FALSE(part);
+    CHECK(f.reenters == 0);
+    CHECK(part.error().message.find("after") == std::string::npos);
+    CHECK(part.error().message.find("Unrecognized flash JEDEC ID") == 0);
+}
+
+TEST_CASE("A confirmation read that disagrees triggers another attempt", "[identify_retry]") {
+    RetryFixture f;
+    f.policy.attempts = 2;
+    f.policy.confirm = true;
+    f.bus.garbageIdSkip = 1; // identify() reads fine, the confirmation read is noise
+    f.bus.garbageIds = 1;
+    REQUIRE(f.run());
+    CHECK(f.reenters == 1);
+    CHECK(f.logs.at(0).find("changed between consecutive reads") != std::string::npos);
+
+    RetryFixture single;
+    single.policy.attempts = 1;
+    single.policy.confirm = true;
+    single.bus.garbageIdSkip = 1;
+    single.bus.garbageIds = 1;
+    auto part = single.run();
+    REQUIRE_FALSE(part);
+    CHECK(part.error().code == ErrorCode::FlashProtocol);
+}
+
+TEST_CASE("A failed ISP re-entry aborts the retry loop", "[identify_retry]") {
+    RetryFixture f;
+    f.policy.attempts = 5;
+    f.bus.garbageIds = 100;
+    f.reenterFails = true;
+    auto part = f.run();
+    REQUIRE_FALSE(part);
+    CHECK(part.error().code == ErrorCode::I2cNack);
+    CHECK(part.error().message.find("re-entry failed") != std::string::npos);
+    CHECK(f.reenters == 1);
 }

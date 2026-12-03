@@ -1,5 +1,27 @@
 # Hardware acceptance
 
+## Linux release build: identification returns noise - 2026-12-03
+
+`erase` (and then `probe`) on the Linux release build, with the board connected as
+`ggggggggA`, failed at identification and issued no erase command. Every JEDEC
+read returned a different value (`51 59 82 82`, `25 A0 21 2A ...`,
+`3A 3A 5A C8 ...`, `75 68 D7 0A`, `60 81 AA A1`), never the expected `EF AA 22`.
+Retrying three times with ISP re-entry (`--identify-attempts`) and enabling
+`--serdb-init` changed nothing.
+
+`i2c-test` on this Linux backend reports **ACK for every address tried**:
+`0x49`, `0x59`, `0x50`, `0x10` and the reserved `0x7f`. ACK detection is
+therefore not trustworthy here, `ISP activation: OK` proves nothing, and
+`--serdb-init` skipped its unlock only because `0x59` "answered". The same
+signature (negative control ACKs, noisy IDs) was recorded in the first Linux
+session; the Windows D2XX backend did report a genuine NACK for `0x7f`.
+
+Likely causes to rule out before changing code: MPSSE data-in `AD2` not tied to
+SDA (the backend samples ACK and read data on `AD2`, and drives SDA on `AD1`),
+target unpowered or not sharing ground, or SDA/SCL swapped. Next steps: power-cycle
+the target, check continuity of `AD1`/`AD2` to SDA, and capture the bus on a logic
+analyzer while running `i2c-test --i2c-address 0x7f`; a correct bus NACKs it.
+
 ## Batched Windows transport validation - 2026-11-25
 
 After the vendor comparison, the Windows backend was changed to bounded

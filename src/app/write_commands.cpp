@@ -1,5 +1,6 @@
 #include "write_commands.hpp"
 #include "write_plan.hpp"
+#include "isp_session.hpp"
 
 #include <algorithm>
 #include <array>
@@ -72,7 +73,17 @@ struct Options {
     bool preserveGaps = false;
     bool trace = false;
     bool stay = false;
+    bool serdb = false;
+    uint32_t identifyAttempts = 3;
 };
+
+void addSharedOptions(CLI::App& command, Options& options) {
+    command.add_flag("--serdb-init", options.serdb,
+        "EXPERIMENTAL: unlock the SoC debug port (SERDB sequence at I2C 0x59) before ISP activation");
+    command.add_option("--identify-attempts", options.identifyAttempts,
+        "Flash identification tries, re-entering ISP between them (1 disables retry)")
+        ->default_val(3)->check(CLI::Range(1, 20));
+}
 
 int runImage(const Options& options, bool writing) {
 #ifdef MSTAR_ENABLE_FTDI
@@ -115,21 +126,17 @@ int runImage(const Options& options, bool writing) {
     mstar::MstarIsp isp(bus, static_cast<uint8_t>(options.address));
     fmt::println(stderr, "Entering ISP...");
     std::fflush(stderr);
-    if (auto r = isp.enter(); !r) { fmt::println(stderr, "ISP activation failed: {}", r.error().message); return 1; }
+    if (auto r = mstar::app::enterIsp(isp, options.serdb); !r) { fmt::println(stderr, "ISP activation failed: {}", r.error().message); return 1; }
     mstar::SpiNand nand(isp);
     bool destructiveStarted = false;
     auto perform = [&]() -> mstar::Result<void> {
         auto error = [](mstar::ErrorCode code, std::string message) { return std::unexpected(mstar::Error{code, std::move(message)}); };
         fmt::println(stderr, "Identifying flash...");
         std::fflush(stderr);
-        auto part = nand.identify();
+        // Only identification is retried (read-only); never retry erase/program
+        // automatically after a possibly completed transfer.
+        auto part = mstar::app::identifyFlash(nand, isp, options.serdb, options.identifyAttempts, true);
         if (!part) return std::unexpected(part.error());
-        // A first-connection issue may require another invocation, but never
-        // retry erase/program automatically after a possibly completed transfer.
-        std::array<uint8_t, 8> id{};
-        if (auto r = nand.readJedecId(id); !r) return r;
-        if (!std::equal(part->id.begin(), part->id.begin() + part->idLength, id.begin()))
-            return error(mstar::ErrorCode::FlashProtocol, "JEDEC ID changed between consecutive reads");
         const auto& g = part->geometry;
         const uint64_t blockBytes = uint64_t(g.pageSize) * g.pagesPerBlock;
         const uint64_t capacity = blockBytes * g.blocksPerLun * g.luns;
@@ -353,6 +360,132 @@ int runImage(const Options& options, bool writing) {
     return 1;
 #endif
 }
+
+// Erase every block of the flash. Blocks carrying a bad-block marker are never
+// erased (that would destroy the only record of the defect) and are reported.
+int runErase(const Options& options) {
+#ifdef MSTAR_ENABLE_FTDI
+    mstar::ProgrammerSelector selector;
+    if (!options.serial.empty()) selector.serial = options.serial;
+    else selector.firstMatch = true;
+    fmt::println(stderr, "Opening programmer...");
+    std::fflush(stderr);
+    auto transport = mstar::ftdi::FtdiI2c::open(selector);
+    if (!transport) { fmt::println(stderr, "Failed to open programmer: {}", transport.error().message); return 1; }
+    mstar::TracingI2cMaster bus(*transport, options.trace ? &std::cerr : nullptr);
+    if (auto r = bus.setClock(options.clock); !r) { fmt::println(stderr, "{}", r.error().message); return 1; }
+    mstar::MstarIsp isp(bus, static_cast<uint8_t>(options.address));
+    fmt::println(stderr, "Entering ISP...");
+    std::fflush(stderr);
+    if (auto r = mstar::app::enterIsp(isp, options.serdb); !r) { fmt::println(stderr, "ISP activation failed: {}", r.error().message); return 1; }
+    mstar::SpiNand nand(isp);
+    bool destructiveStarted = false;
+    bool eraseFinished = false;
+    uint32_t totalBlocks = 0;
+    uint32_t erasedBlocks = 0;
+    std::vector<uint32_t> markedBlocks;
+    auto perform = [&]() -> mstar::Result<void> {
+        fmt::println(stderr, "Identifying flash...");
+        std::fflush(stderr);
+        // Never erase on the strength of a single identification: the helper
+        // requires two matching reads and retries only these read-only steps.
+        auto part = mstar::app::identifyFlash(nand, isp, options.serdb, options.identifyAttempts, true);
+        if (!part) return std::unexpected(part.error());
+        fmt::println(stderr, "Configuring ECC reads...");
+        std::fflush(stderr);
+        if (auto r = nand.configureRead(*part); !r) return r;
+        totalBlocks = part->geometry.blocksPerLun;
+        fmt::println("Flash: {} {}; {} blocks of {} bytes", part->vendor, part->model, totalBlocks,
+                     uint64_t(part->geometry.pageSize) * part->geometry.pagesPerBlock);
+        std::fflush(stdout);
+        if (options.dryRun) {
+            Progress markers("Checking bad-block markers", totalBlocks, "blocks", "block");
+            for (uint32_t block = 0; block < totalBlocks; ++block) {
+                auto bad = nand.isBadBlock(block);
+                if (!bad) return std::unexpected(bad.error());
+                if (*bad) markedBlocks.push_back(block);
+                markers.advance(block);
+            }
+            return {};
+        }
+        fmt::println(stderr, "Configuring flash for erasing...");
+        std::fflush(stderr);
+        if (auto r = nand.configureWrite(); !r) return r;
+        Progress erasing("Erasing flash", totalBlocks, "blocks", "block");
+        for (uint32_t block = 0; block < totalBlocks; ++block) {
+            destructiveStarted = true; // even an unsuccessful erase may reach flash
+            // eraseBlock rechecks the markers itself and refuses marked blocks
+            // before issuing any command. Any other failure (including an
+            // unreadable marker) stops the erase; it is never retried because
+            // the device may already have acted on the command.
+            auto erased = nand.eraseBlock(block);
+            if (!erased) {
+                if (erased.error().code != mstar::ErrorCode::BadBlock) return erased;
+                markedBlocks.push_back(block);
+            } else {
+                ++erasedBlocks;
+            }
+            erasing.advance(block);
+        }
+        eraseFinished = true;
+        return {};
+    };
+    mstar::Result<void> operation;
+    try {
+        operation = perform();
+    } catch (const std::exception& error) {
+        operation = std::unexpected(mstar::Error{mstar::ErrorCode::Io, error.what()});
+    }
+    std::fflush(stdout);
+    fmt::println(stderr, "Restoring flash settings...");
+    std::fflush(stderr);
+    auto cleanup = nand.restoreReadConfiguration();
+    if (!cleanup) {
+        if (operation) operation = cleanup;
+        else operation.error().message += "; cleanup: " + cleanup.error().message;
+    }
+    if (!options.stay) {
+        fmt::println(stderr, "Leaving ISP...");
+        std::fflush(stderr);
+        if (auto r = isp.leave(); !r) {
+            if (operation) operation = r;
+            else operation.error().message += "; ISP exit: " + r.error().message;
+        }
+    }
+    if (!operation) {
+        fmt::println(stderr, "Erase failed: {}", operation.error().message);
+        if (eraseFinished)
+            fmt::println(stderr, "Every block was processed ({} of {} erased); only cleanup failed.",
+                         erasedBlocks, totalBlocks);
+        else if (destructiveStarted)
+            fmt::println(stderr, "Flash may be partially erased ({} of {} blocks erased successfully).",
+                         erasedBlocks, totalBlocks);
+        else
+            fmt::println(stderr, "No erase commands were issued.");
+        return 1;
+    }
+    if (!markedBlocks.empty()) {
+        std::string list;
+        for (size_t i = 0; i < markedBlocks.size() && i < 32; ++i)
+            list += fmt::format("{}{}", i ? ", " : "", markedBlocks[i]);
+        if (markedBlocks.size() > 32) list += ", ...";
+        fmt::println("{} marked block(s) {}: {}", markedBlocks.size(),
+                     options.dryRun ? "found" : "skipped (not erased)", list);
+    }
+    if (options.dryRun)
+        fmt::println("Erase dry run (no erase commands issued): {} of {} blocks would be erased{}",
+                     totalBlocks - markedBlocks.size(), totalBlocks,
+                     options.stay ? "; ISP exit omitted" : "");
+    else
+        fmt::println("Erase successful: {} of {} blocks erased{}", erasedBlocks, totalBlocks,
+                     options.stay ? "; ISP exit omitted" : "");
+    return 0;
+#else
+    (void)options;
+    fmt::println(stderr, "No programmer backends are enabled in this build.");
+    return 1;
+#endif
+}
 }
 
 void addWriteCommands(CLI::App& app) {
@@ -384,6 +517,7 @@ void addWriteCommands(CLI::App& app) {
         command->add_option("--i2c-clock", options->clock, "I2C clock in Hz")->default_val(100000);
         command->add_flag("--trace-i2c", options->trace, "Trace I2C transactions to stderr");
         command->add_flag("--stay-in-isp", options->stay, "Omit ISP exit after restoring flash settings");
+        addSharedOptions(*command, *options);
         command->callback([options, writing] {
             if (writing && options->image.empty() && options->config.empty()) {
                 fmt::println(stderr, "Write requires an image or --config");
@@ -392,4 +526,18 @@ void addWriteCommands(CLI::App& app) {
             std::exit(runImage(*options, writing));
         });
     }
+
+    auto options = std::make_shared<Options>();
+    auto* erase = app.add_subcommand("erase",
+        "Erase the entire flash (all blocks without a bad-block marker)");
+    erase->add_option("--serial", options->serial,
+        "Programmer serial shown by list (default: first detected programmer)");
+    erase->add_flag("--dry-run", options->dryRun,
+        "Scan bad-block markers and report what would be erased, without erasing");
+    erase->add_option("--i2c-address", options->address, "ISP I2C address")->default_val(0x49)->check(CLI::Range(0, 0x7F));
+    erase->add_option("--i2c-clock", options->clock, "I2C clock in Hz")->default_val(100000);
+    erase->add_flag("--trace-i2c", options->trace, "Trace I2C transactions to stderr");
+    erase->add_flag("--stay-in-isp", options->stay, "Omit ISP exit after restoring flash settings");
+    addSharedOptions(*erase, *options);
+    erase->callback([options] { std::exit(runErase(*options)); });
 }

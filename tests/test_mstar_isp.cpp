@@ -188,3 +188,63 @@ TEST_CASE("MstarIsp preserves activation and status-transfer failures", "[isp]")
     CHECK(result.error().message == "mock write NACK; ISP status check failed: mock writeRead failure");
     CHECK(i2c.transactions.size() == 2);
 }
+
+TEST_CASE("MstarIsp does not touch the debug port unless asked", "[isp][serdb]") {
+    MockI2cMaster i2c;
+    MstarIsp isp(i2c);
+    REQUIRE(isp.enter());
+    REQUIRE(i2c.transactions.size() == 1);
+    CHECK(i2c.transactions[0].address == MstarIsp::kDefaultIspAddress);
+    CHECK(isp.debugPortNote().empty());
+}
+
+TEST_CASE("MstarIsp SERDB unlock sends the microsnander sequence before MSTAR", "[isp][serdb]") {
+    MockI2cMaster i2c;
+    MstarIsp isp(i2c);
+    isp.setDebugPortInit(true);
+    i2c.failNextRead = true; // the 0x59 probe is not answered: unlock is needed
+    i2c.queueResponse({0x00}); // UART register reads back zero
+    REQUIRE(isp.enter());
+
+    std::vector<std::vector<uint8_t>> writes;
+    for (const auto& t : i2c.transactions) if (t.kind == TransactionKind::Write) {
+        CHECK(t.address == (writes.size() < 12 ? 0x59 : 0x49));
+        writes.push_back(t.tx);
+    }
+    const std::vector<std::vector<uint8_t>> expected{
+        {'S', 'E', 'R', 'D', 'B'}, {0x81}, {0x83}, {0x84}, {0x53}, {0x7F}, {0x35}, {0x71},
+        {0x10, 0, 0, 0x0E, 0x12, 0, 0}, {0x10, 0, 0, 0x0E, 0x12, 0},
+        {0x34}, {0x45}, {'M', 'S', 'T', 'A', 'R'}};
+    CHECK(writes == expected);
+    // The UART register read sits between the second UART write and 0x34.
+    REQUIRE(i2c.transactions.size() == 14);
+    CHECK(i2c.transactions[10].kind == TransactionKind::Read);
+    CHECK(i2c.transactions[10].address == 0x59);
+    CHECK(isp.debugPortNote().find("unlock sent") != std::string::npos);
+}
+
+TEST_CASE("MstarIsp skips SERDB when the debug port already answers", "[isp][serdb]") {
+    MockI2cMaster i2c;
+    MstarIsp isp(i2c);
+    isp.setDebugPortInit(true);
+    REQUIRE(isp.enter());
+    REQUIRE(i2c.transactions.size() == 2);
+    CHECK(i2c.transactions[0].kind == TransactionKind::Read);
+    CHECK(i2c.transactions[0].address == 0x59);
+    CHECK(i2c.transactions[1].tx == std::vector<uint8_t>{'M', 'S', 'T', 'A', 'R'});
+    CHECK(isp.debugPortNote().find("skipped") != std::string::npos);
+}
+
+TEST_CASE("MstarIsp SERDB failure is reported but does not block activation", "[isp][serdb]") {
+    MockI2cMaster i2c;
+    MstarIsp isp(i2c);
+    isp.setDebugPortInit(true);
+    i2c.failNextRead = true;        // probe unanswered
+    i2c.queueResponse({0x01});      // UART register reads back non-zero
+    REQUIRE(isp.enter());
+    CHECK(isp.debugPortNote().find("failed") != std::string::npos);
+    CHECK(i2c.transactions.back().tx == std::vector<uint8_t>{'M', 'S', 'T', 'A', 'R'});
+    // The leave bytes are not sent after a failed register check.
+    for (const auto& t : i2c.transactions)
+        CHECK(t.tx != std::vector<uint8_t>{0x34});
+}

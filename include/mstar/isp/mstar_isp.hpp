@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
 
 #include "mstar/flash/spi_bus.hpp"
 #include "mstar/result.hpp"
@@ -23,11 +24,22 @@ enum class MstarDdcCommand : uint8_t {
 class MstarIsp final : public SpiBus {
 public:
     static constexpr uint8_t kDefaultIspAddress = 0x49;
+    /// SoC debug port that routes the UART pins to the ISP bridge.
+    static constexpr uint8_t kDebugPortAddress = 0x59;
 
     explicit MstarIsp(
         I2cMaster& i2c,
         uint8_t ispAddress = kDefaultIspAddress
     );
+
+    /// EXPERIMENTAL, off by default. When enabled, enter() first unlocks the SoC
+    /// debug port (the "SERDB" sequence microsnander sends to 0x59) unless that
+    /// port already ACKs a one-byte read. Failure there is not fatal: it is
+    /// recorded in debugPortNote() and activation proceeds as usual.
+    void setDebugPortInit(bool enabled) { debugPortInit_ = enabled; }
+
+    /// Human-readable outcome of the last debug-port step; empty if it did not run.
+    const std::string& debugPortNote() const { return debugPortNote_; }
 
     /// Sends the "MSTAR" activation string in a single I2C transaction.
     /// If it is NACKed, accept an already active interface only after an
@@ -53,6 +65,10 @@ public:
 private:
     I2cMaster* i2c_;
     uint8_t ispAddress_;
+    bool debugPortInit_ = false;
+    std::string debugPortNote_;
+
+    Result<void> unlockDebugPort();
 };
 
 } // namespace mstar

@@ -192,6 +192,14 @@ tails are read before any erase, including when backup is omitted. With
 `--backup`, all affected blocks are backed up and compared before any erase.
 `--dry-run` performs these preflight steps and any requested backup, then stops.
 
+To erase the entire flash, use `erase` (add `--dry-run` to only scan for
+bad-block markers). It has no confirmation prompt or backup; blocks marked bad
+are skipped and reported, never erased:
+
+```console
+./build/linux/mstar-cli erase --serial ggggggggA
+```
+
 The backup includes spare/parity bytes and cannot be passed directly to `write`.
 Main-area programming regenerates ECC but does not preserve user OOB metadata.
 The implementation is offline-tested; no programming trial has been performed

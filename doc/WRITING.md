@@ -44,7 +44,47 @@ is optional in either mode and requires a new path when supplied. Omitting it
 skips backup creation, comparison and their full-page reads. Both commands accept `--trace-i2c`,
 `--i2c-address`, `--i2c-clock`, and `--stay-in-isp`. The last option omits ISP
 exit but still restores flash settings. Success is exit 0; any failure is nonzero.
-There is no standalone CLI `erase` or raw/OOB programming command yet.
+There is no raw/OOB programming command yet.
+
+## Erasing the whole flash
+
+```sh
+# Report which blocks carry a bad-block marker; nothing is erased:
+./build/linux/mstar-cli erase --serial ggggggggA --dry-run
+
+# Erase every block that has no bad-block marker:
+./build/linux/mstar-cli erase --serial ggggggggA
+```
+
+`erase` identifies the part (requiring a second matching JEDEC response),
+clears volatile block protection and erases block by block. There is no
+confirmation prompt and no backup: use `read` first if the contents matter.
+Blocks with a bad-block marker (see the marker rules below) are **skipped, never
+erased**, since erasing would destroy the factory defect record; their numbers
+are listed and the command still succeeds. An unreadable marker, E-FAIL, WEL or
+protection failure stops the command with exit 1 and is not retried. Success
+means the chip reported no erase failure for every unmarked block; the data is
+not read back. Options: `--serial` (default: first detected programmer),
+`--dry-run`, `--i2c-address`, `--i2c-clock`, `--trace-i2c`, `--stay-in-isp`,
+`--identify-attempts` and `--serdb-init` (below). Flash settings are restored on
+every exit path.
+
+### Unreliable identification
+
+`read`, `write`, `verify` and `erase` retry **identification only**: when the JEDEC
+ID is unknown or inconsistent they re-enter ISP and try again, up to
+`--identify-attempts N` times (default 3; `1` disables retry; 200 ms between
+tries). Only reset/ID/feature reads are repeated, so nothing destructive can be
+sent before a part has been identified; erase/program commands are never
+retried. `write`/`verify`/`erase` additionally require a second matching ID read
+inside each attempt. After the last failure the error lists the attempt count.
+
+`--serdb-init` (all of the above and `probe`) is **experimental** and off by
+default. Before the `MSTAR` string it sends the `SERDB` debug-port unlock that
+microsnander's `sigmastar.c` sends to I2C `0x59`, unless `0x59` already ACKs a
+one-byte read. The outcome is printed as `Debug port: ...`; a failed unlock is
+reported but does not stop activation. It has not yet been shown to help on the
+bench.
 
 Progress is flushed to stderr during marker checks, any backup creation and
 comparison, preserved-tail reads, programming and image verification. Each stage reports completed

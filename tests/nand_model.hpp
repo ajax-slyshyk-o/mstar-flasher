@@ -32,6 +32,8 @@ public:
     bool failureAfterEffect = false;
     bool failureUsed = false;
     unsigned erases = 0, programs = 0;
+    unsigned garbageIdSkip = 0; // good ID reads before the noisy ones begin
+    unsigned garbageIds = 0; // number of leading JEDEC ID reads that return noise
     unsigned busyReads = 0;
     std::vector<std::vector<uint8_t>> commands;
     std::map<uint32_t, std::vector<uint8_t>> storage;
@@ -82,6 +84,13 @@ private:
         switch (tx[0]) {
         case 0xFF: wel = false; status = 0; programLoaded = false; break;
         case 0x9F:
+            if (garbageIdSkip) {
+                --garbageIdSkip;
+            } else if (garbageIds) {
+                --garbageIds;
+                for (size_t i = 0; i < rx.size(); ++i) rx[i] = static_cast<uint8_t>(0x51 + 0x2D * i);
+                break;
+            }
             std::copy_n(part.id.begin(), std::min(rx.size(), part.idLength), rx.begin());
             break;
         case 0x0F:
