@@ -157,6 +157,7 @@ Result<void> SpiNand::configureRead(const FlashPart& part) {
             "Failed to enable/verify SPI-NAND ECC and per-page read mode"});
     }
     readPart_ = part;
+    unmarked_.assign(part.geometry.blocksPerLun, false);
     return {};
 }
 
@@ -179,6 +180,7 @@ Result<void> SpiNand::restoreReadConfiguration() {
 
 Result<void> SpiNand::restoreEccConfiguration() {
     readPart_.reset();
+    unmarked_.clear();
     if (!changedConfigMask_) return {};
     auto value = getFeature(kFeatureAddressConfig);
     if (!value) return std::unexpected(value.error());

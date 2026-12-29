@@ -44,4 +44,21 @@ Result<void> TracingI2cMaster::writeRead(uint8_t address, std::span<const uint8_
                                      result ? bytes(rx) : status(result));
     return result;
 }
+I2cTransferResult TracingI2cMaster::transfer(uint8_t address, std::span<const I2cMessage> body,
+                                           std::span<const uint8_t> release) {
+    // Forward as one call: tracing must not change how the transport batches.
+    auto result = inner_.transfer(address, body, release);
+    if (!trace_) return result;
+    // The body has one status: a queued transport cannot attribute it per line.
+    for (const auto& message : body) {
+        if (message.rx.empty())
+            *trace_ << fmt::format("I2C W {:#04x}: {} -> {}\n", address, bytes(message.tx),
+                                   status(result.body));
+        else
+            *trace_ << fmt::format("I2C WR {:#04x}: {} -> {}\n", address, bytes(message.tx),
+                                   result.body ? bytes(message.rx) : status(result.body));
+    }
+    *trace_ << fmt::format("I2C W {:#04x}: {} -> {}\n", address, bytes(release), status(result.release));
+    return result;
+}
 } // namespace mstar

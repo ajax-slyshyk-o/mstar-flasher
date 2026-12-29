@@ -11,6 +11,8 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <numeric>
+#include <utility>
 #include <CLI/CLI.hpp>
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
@@ -81,7 +83,7 @@ void addSharedOptions(CLI::App& command, Options& options) {
     command.add_flag("--serdb-init", options.serdb,
         "EXPERIMENTAL: unlock the SoC debug port (SERDB sequence at I2C 0x59) before ISP activation");
     command.add_option("--identify-attempts", options.identifyAttempts,
-        "Flash identification tries, re-entering ISP between them (1 disables retry)")
+        "Tries for identification and read-only setup, re-entering ISP between them (1 disables retry)")
         ->default_val(3)->check(CLI::Range(1, 20));
 }
 
@@ -144,7 +146,9 @@ int runImage(const Options& options, bool writing) {
                 writing ? blockBytes : g.pageSize, !options.config.empty(), writing); !r) return r;
         fmt::println(stderr, "Configuring ECC reads...");
         std::fflush(stderr);
-        if (auto r = nand.configureRead(*part); !r) return r;
+        const auto configure = [&] { return nand.configureRead(*part); };
+        if (auto r = mstar::app::retrySetup(isp, options.serdb, options.identifyAttempts, configure); !r)
+            return r;
         uint64_t totalBytes = 0;
         fmt::println("Flash: {} {}", part->vendor, part->model);
         if (!options.config.empty())
@@ -183,14 +187,22 @@ int runImage(const Options& options, bool writing) {
             if (backingUp)
                 fmt::println(stderr, "Raw backup: {} bytes; saved and compared before erase",
                              uint64_t(pages.size()) * (uint64_t(g.pageSize) + g.oobSize));
-            Progress markers("Checking bad-block markers", blocks.size(), "blocks", "block");
-            for (const auto block : blocks) {
-                auto bad = nand.isBadBlock(block);
-                if (!bad) return std::unexpected(bad.error());
-                if (*bad) return error(mstar::ErrorCode::BadBlock,
-                    fmt::format("Marked block {} in requested range; no blocks erased", block));
-                markers.advance(block);
-            }
+            std::vector<uint32_t> marked;
+            bool retrying = false;
+            const auto scan = [&]() -> mstar::Result<void> {
+                // A failed scan may leave settings changed; configure again first.
+                if (std::exchange(retrying, true))
+                    if (auto r = nand.configureRead(*part); !r) return r;
+                Progress markers("Checking bad-block markers", blocks.size(), "blocks", "block");
+                auto found = nand.findBadBlocks(blocks, [&](uint32_t block) { markers.advance(block); });
+                if (!found) return std::unexpected(found.error());
+                marked = std::move(*found);
+                return {};
+            };
+            if (auto r = mstar::app::retrySetup(isp, options.serdb, options.identifyAttempts, scan); !r)
+                return r;
+            if (!marked.empty()) return error(mstar::ErrorCode::BadBlock,
+                fmt::format("Marked block {} in requested range; no blocks erased", marked.front()));
             if (backingUp) {
                 // The backup is headerless, interleaved main+physical OOB, with a
                 // separate manifest. noreplace also protects against path races.
@@ -391,40 +403,39 @@ int runErase(const Options& options) {
         // requires two matching reads and retries only these read-only steps.
         auto part = mstar::app::identifyFlash(nand, isp, options.serdb, options.identifyAttempts, true);
         if (!part) return std::unexpected(part.error());
-        fmt::println(stderr, "Configuring ECC reads...");
-        std::fflush(stderr);
-        if (auto r = nand.configureRead(*part); !r) return r;
         totalBlocks = part->geometry.blocksPerLun;
         fmt::println("Flash: {} {}; {} blocks of {} bytes", part->vendor, part->model, totalBlocks,
                      uint64_t(part->geometry.pageSize) * part->geometry.pagesPerBlock);
         std::fflush(stdout);
-        if (options.dryRun) {
+        // Read every marker before the first erase, so an unreadable one stops
+        // the command with the flash untouched.
+        std::vector<uint32_t> blocks(totalBlocks);
+        std::iota(blocks.begin(), blocks.end(), 0u);
+        const auto scan = [&]() -> mstar::Result<void> {
+            fmt::println(stderr, "Configuring ECC reads...");
+            std::fflush(stderr);
+            if (auto r = nand.configureRead(*part); !r) return r;
             Progress markers("Checking bad-block markers", totalBlocks, "blocks", "block");
-            for (uint32_t block = 0; block < totalBlocks; ++block) {
-                auto bad = nand.isBadBlock(block);
-                if (!bad) return std::unexpected(bad.error());
-                if (*bad) markedBlocks.push_back(block);
-                markers.advance(block);
-            }
+            auto marked = nand.findBadBlocks(blocks, [&](uint32_t block) { markers.advance(block); });
+            if (!marked) return std::unexpected(marked.error());
+            markedBlocks = std::move(*marked);
             return {};
-        }
+        };
+        if (auto r = mstar::app::retrySetup(isp, options.serdb, options.identifyAttempts, scan); !r)
+            return r;
+        if (options.dryRun) return {};
         fmt::println(stderr, "Configuring flash for erasing...");
         std::fflush(stderr);
         if (auto r = nand.configureWrite(); !r) return r;
-        Progress erasing("Erasing flash", totalBlocks, "blocks", "block");
-        for (uint32_t block = 0; block < totalBlocks; ++block) {
+        Progress erasing("Erasing flash", totalBlocks - markedBlocks.size(), "blocks", "block");
+        for (const auto block : blocks) {
+            // Marked blocks are never erased: that would destroy the defect record.
+            if (std::binary_search(markedBlocks.begin(), markedBlocks.end(), block)) continue;
             destructiveStarted = true; // even an unsuccessful erase may reach flash
-            // eraseBlock rechecks the markers itself and refuses marked blocks
-            // before issuing any command. Any other failure (including an
-            // unreadable marker) stops the erase; it is never retried because
-            // the device may already have acted on the command.
-            auto erased = nand.eraseBlock(block);
-            if (!erased) {
-                if (erased.error().code != mstar::ErrorCode::BadBlock) return erased;
-                markedBlocks.push_back(block);
-            } else {
-                ++erasedBlocks;
-            }
+            // A failure stops the erase; it is never retried because the device
+            // may already have acted on the command.
+            if (auto r = nand.eraseBlock(block); !r) return r;
+            ++erasedBlocks;
             erasing.advance(block);
         }
         eraseFinished = true;

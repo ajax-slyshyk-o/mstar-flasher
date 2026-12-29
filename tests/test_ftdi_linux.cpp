@@ -8,6 +8,8 @@
 #undef DEPRECATED // libftdi 1.5 and Catch2 both define this macro.
 #include <catch2/catch_test_macros.hpp>
 #include "mstar/transport/ftdi/ftdi_i2c.hpp"
+#include "mstar/isp/mstar_isp.hpp"
+#include "mpsse_model.hpp"
 
 // Fake C APIs only: this executable does not link libusb or libftdi.
 struct libusb_context {};
@@ -22,18 +24,24 @@ struct libusb_device_handle { libusb_device* device; };
 using namespace mstar;
 using mstar::ftdi::FtdiI2c;
 namespace {
-struct Fake {
+struct Fake : mstar::test::MpsseModel {
     libusb_context usb;
     std::vector<libusb_device> devices{libusb_device{}};
-    std::vector<std::vector<uint8_t>> writes;
-    std::deque<uint8_t> replies{0xFA, 0xAA, 0xFA, 0xAB};
-    std::deque<int> reads;
+    std::vector<std::vector<uint8_t>> writes;    // synchronous: engine setup, STOP
+    std::vector<std::vector<uint8_t>> submitted; // one per I2C call
+    std::vector<char> calls;                     // S submit, R read, D done, C cancel
     std::string failure;
+    bool restartFails = false; // MPSSE cannot be enabled again
     int openStatus = 0;
     int contexts = 0, handles = 0, lists = 0, closes = 0, opens = 0;
-    int shortWriteAt = -1;
+    int pending = 0; // submitted transfers not yet reaped
+    int resets = 0;
+    unsigned idleReads = 0; // reads that return only modem status first
+    int maxRead = 1 << 20;
     ftdi_interface interface = INTERFACE_ANY;
     libusb_device* openedDevice = nullptr;
+    // Forget everything recorded while opening.
+    void quiet() { writes.clear(); submitted.clear(); calls.clear(); resets = 0; }
 } fake;
 struct Fixture {
     Fixture() { fake = Fake{}; }
@@ -41,25 +49,17 @@ struct Fixture {
         CHECK(fake.contexts == 0);
         CHECK(fake.handles == 0);
         CHECK(fake.lists == 0);
+        CHECK(fake.pending == 0);
     }
 };
-std::vector<uint8_t> start() {
-    std::vector<uint8_t> bytes{0x80, 2, 0x13};
-    for (uint8_t value : {uint8_t{3}, uint8_t{1}})
-        for (int i = 0; i < (value == 3 ? 10 : 20); ++i) bytes.insert(bytes.end(), {0x80, value, 0x13});
-    bytes.insert(bytes.end(), {0x80, 0, 0x13});
-    return bytes;
-}
 std::vector<uint8_t> stop() {
-    std::vector<uint8_t> bytes;
+    std::vector<uint8_t> bytes{0x80, 0, 0x11};
     for (uint8_t value : {uint8_t{0}, uint8_t{1}, uint8_t{3}})
         for (int i = 0; i < 10; ++i) bytes.insert(bytes.end(), {0x80, value, 0x13});
     bytes.insert(bytes.end(), {0x80, 3, 0x10});
     return bytes;
 }
-std::vector<uint8_t> sendByte(uint8_t value) {
-    return {0x80, 2, 0x13, 0x13, 7, value, 0x80, 0, 0x11, 0x22, 0, 0x87};
-}
+using Transactions = std::vector<std::vector<uint8_t>>;
 }
 
 extern "C" {
@@ -103,30 +103,55 @@ int ftdi_usb_close(ftdi_context* ctx) {
     --fake.handles;
     return 0;
 }
-int ftdi_tcioflush(ftdi_context*) { return fake.failure == "flush" ? -1 : 0; }
+int ftdi_tcioflush(ftdi_context*) { fake.replies.clear(); return fake.failure == "flush" ? -1 : 0; }
 int ftdi_set_latency_timer(ftdi_context*, unsigned char) { return 0; }
+int ftdi_write_data_set_chunksize(ftdi_context*, unsigned int) { return 0; }
 int ftdi_set_bitmode(ftdi_context*, unsigned char, unsigned char mode) {
-    return fake.failure == "mode" && mode == BITMODE_MPSSE ? -1 : 0;
+    if (mode == BITMODE_RESET) ++fake.resets;
+    return (fake.failure == "mode" || fake.restartFails) && mode == BITMODE_MPSSE ? -1 : 0;
 }
 int ftdi_write_data(ftdi_context*, const unsigned char* bytes, int size) {
     fake.writes.emplace_back(bytes, bytes + size);
-    if (fake.shortWriteAt == static_cast<int>(fake.writes.size()) - 1) return size - 1;
-    if (fake.failure == "write") return -1;
+    fake.interpret(fake.writes.back());
+    if (fake.failure == "bad sync") std::fill(fake.replies.begin(), fake.replies.end(), uint8_t{0});
+    if (fake.failure == "sync timeout") fake.replies.clear();
     return size;
 }
+ftdi_transfer_control* ftdi_write_data_submit(ftdi_context*, unsigned char* bytes, int size) {
+    fake.calls.push_back('S');
+    fake.submitted.emplace_back(bytes, bytes + size);
+    if (fake.failure == "submit") return nullptr;
+    fake.interpret(fake.submitted.back());
+    if (fake.failure == "timeout") fake.replies.clear();
+    ++fake.pending;
+    auto* control = new ftdi_transfer_control{};
+    control->size = size;
+    return control;
+}
+int ftdi_transfer_data_done(ftdi_transfer_control* control) {
+    fake.calls.push_back('D');
+    const int size = control->size;
+    delete control;
+    --fake.pending;
+    if (fake.failure == "done") return -1;
+    return fake.failure == "short" ? size - 1 : size;
+}
+void ftdi_transfer_data_cancel(ftdi_transfer_control* control, timeval*) {
+    fake.calls.push_back('C');
+    delete control;
+    --fake.pending;
+}
 int ftdi_read_data(ftdi_context* ctx, unsigned char* bytes, int size) {
-    CHECK(size == 1);
+    CHECK(size > 0);
     CHECK(ctx->usb_read_timeout > 0);
     CHECK(ctx->usb_read_timeout <= 1000);
-    if (!fake.reads.empty()) {
-        const int result = fake.reads.front();
-        fake.reads.pop_front();
-        if (result != 1) return result;
-    }
+    if (fake.pending) fake.calls.push_back('R');
+    if (fake.idleReads) { --fake.idleReads; return 0; }
     if (fake.replies.empty()) return LIBUSB_ERROR_TIMEOUT;
-    *bytes = fake.replies.front();
-    fake.replies.pop_front();
-    return 1;
+    const int count = std::min({size, fake.maxRead, static_cast<int>(fake.replies.size())});
+    std::copy_n(fake.replies.begin(), count, bytes);
+    fake.replies.erase(fake.replies.begin(), fake.replies.begin() + count);
+    return count;
 }
 ssize_t libusb_get_device_list(libusb_context*, libusb_device*** list) {
     if (fake.failure == "list") return LIBUSB_ERROR_IO;
@@ -287,59 +312,173 @@ TEST_CASE_METHOD(Fixture, "Linux H-series channel selection and clock base", "[l
     CHECK(fake.writes[2] == std::vector<uint8_t>{0x8B, 0x8D, 0x97});
 }
 
-TEST_CASE_METHOD(Fixture, "Linux repeated START reads ACK all but the final byte", "[linux]") {
+TEST_CASE_METHOD(Fixture, "Linux combined reads are one USB write with a repeated START", "[linux]") {
     auto device = FtdiI2c::open({});
     REQUIRE(device);
-    fake.writes.clear();
-    fake.replies = {0xFE, 0, 0, 0xEF, 0xAA}; // upper ACK bits are irrelevant
-    fake.reads = {0, 1}; // libftdi may first return only modem-status data
+    fake.quiet();
+    fake.ackScript = {0xFE, 0, 0}; // upper ACK bits are irrelevant
+    fake.readData = {0xEF, 0xAA};
+    fake.idleReads = 2; // libftdi may first return only modem-status data
     const std::array<uint8_t, 1> tx{0x11};
     std::array<uint8_t, 2> rx{};
     REQUIRE(device->writeRead(0x49, tx, rx));
     CHECK(rx == std::array<uint8_t, 2>{0xEF, 0xAA});
-    CHECK(fake.writes == std::vector<std::vector<uint8_t>>{
-        start(), sendByte(0x92), sendByte(0x11), start(), sendByte(0x93),
-        {0x80, 0, 0x11, 0x22, 7, 0x80, 0, 0x13, 0x13, 0, 0, 0x80, 0, 0x11, 0x87},
-        {0x80, 0, 0x11, 0x22, 7, 0x80, 0, 0x11, 0x13, 0, 0xFF, 0x80, 0, 0x11, 0x87}, stop()});
+    CHECK(fake.events == std::vector<char>{'S', 'W', 'W', 'S', 'W', 'R', 'R', 'P'});
+    CHECK(fake.masterNacks == std::vector<bool>{false, true});
+    CHECK(fake.submitted.size() == 1);
+    CHECK(fake.submitted.front().back() == 0x87);
+    CHECK(fake.writes.empty());
 }
 
-TEST_CASE_METHOD(Fixture, "Linux transfer errors stop the bus without retrying commands", "[linux]") {
+TEST_CASE_METHOD(Fixture, "Linux sends a whole SPI transaction as one USB write and one read", "[linux][isp]") {
     auto device = FtdiI2c::open({});
     REQUIRE(device);
-    fake.writes.clear();
+    fake.quiet();
+    MstarIsp isp(*device, 0x49);
+    std::vector<uint8_t> page(2176);
+    for (std::size_t i = 0; i < page.size(); ++i) page[i] = static_cast<uint8_t>(i * 37);
+    fake.readData.assign(page.begin(), page.end());
+    const std::array<uint8_t, 4> command{0x03, 0, 0, 0};
+    std::vector<uint8_t> rx(page.size());
+    REQUIRE(isp.transaction(command, rx));
+    CHECK(rx == page);
+    CHECK(fake.transactions == Transactions{{0x92, 0x10, 0x03, 0, 0, 0}, {0x92, 0x11}, {0x93}, {0x92, 0x12}});
+    CHECK(fake.stops == 3);
+    CHECK(fake.submitted.size() == 1);
+    CHECK(fake.writes.empty());
+    CHECK(fake.calls == std::vector<char>{'S', 'R', 'D'});
+}
+
+TEST_CASE_METHOD(Fixture, "Linux collects replies while a large write is still pending", "[linux]") {
+    auto device = FtdiI2c::open({});
+    REQUIRE(device);
+    fake.quiet();
+    fake.maxRead = 62; // one full-speed packet at a time
+    REQUIRE(device->write(0x49, std::vector<uint8_t>(2052, 0xA5)));
+    CHECK(fake.transmitted.size() == 2053);
+    CHECK(fake.submitted.size() == 1);
+    REQUIRE(fake.calls.size() > 3);
+    CHECK(fake.calls.front() == 'S');
+    CHECK(fake.calls[1] == 'R');
+    CHECK(fake.calls.back() == 'D');
+    CHECK(fake.replies.empty());
+}
+
+TEST_CASE_METHOD(Fixture, "Linux reports NACKs from a queued call and stays usable", "[linux]") {
+    auto device = FtdiI2c::open({});
+    REQUIRE(device);
+    fake.quiet();
+    std::string expected;
+    // Settling before the sample is what makes these visible at all.
+    SECTION("address") { fake.ackScript = {1}; expected = "address 0x49 was NACKed"; }
+    SECTION("data") { fake.ackScript = {0, 0, 1}; expected = "data byte 1 (0x02)"; }
+    auto result = device->write(0x49, std::array<uint8_t, 3>{1, 2, 3});
+    REQUIRE_FALSE(result);
+    CHECK(result.error().code == ErrorCode::I2cNack);
+    CHECK(result.error().message.find(expected) != std::string::npos);
+    CHECK(fake.transmitted.size() == 4); // already queued: every byte was clocked
+    CHECK(fake.stops == 1);
+    CHECK(fake.resets == 0);
+    CHECK(fake.replies.empty());
+    REQUIRE(device->write(0x49, {}));
+}
+
+TEST_CASE_METHOD(Fixture, "Linux attributes queued NACKs to the SPI body or to SPI_END", "[linux][isp]") {
+    auto device = FtdiI2c::open({});
+    REQUIRE(device);
+    fake.quiet();
+    MstarIsp isp(*device, 0x49);
+    fake.readData = {0x11};
+    std::array<uint8_t, 1> rx{};
+    const std::array<uint8_t, 1> command{0x9F};
+    // ACK slots: 92 10 9F | 92 11 93 | 92 12
+    std::string expected;
+    std::size_t submissions = 1; // SPI_END is queued with the body
+    SECTION("body") { fake.ackScript = {0, 0, 1}; expected = "I2C write to 0x49 was NACKed at data byte 1 (0x9f)"; }
+    SECTION("SPI_END") {
+        fake.ackScript = {0, 0, 0, 0, 0, 0, 1};
+        expected = "SPI_END failed: I2C write address 0x49 was NACKed";
+        submissions = 2; // refused, so offered once more on its own
+    }
+    auto result = isp.transaction(command, rx);
+    REQUIRE_FALSE(result);
+    CHECK(result.error().message == expected);
+    CHECK(fake.transactions.back() == std::vector<uint8_t>{0x92, 0x12});
+    CHECK(fake.submitted.size() == submissions);
+}
+
+TEST_CASE_METHOD(Fixture, "Linux USB failures resynchronize, release the bus and never replay", "[linux]") {
+    auto device = FtdiI2c::open({});
+    REQUIRE(device);
+    fake.quiet();
     ErrorCode expected = ErrorCode::I2cTransfer;
-    SECTION("address NACK") { fake.replies = {1}; expected = ErrorCode::I2cNack; }
-    SECTION("data NACK") { fake.replies = {0, 1}; expected = ErrorCode::I2cNack; }
-    SECTION("timeout") { fake.replies.clear(); expected = ErrorCode::Timeout; }
-    SECTION("short write") { fake.shortWriteAt = 1; }
-    SECTION("driver failure") { fake.failure = "write"; expected = ErrorCode::Ftdi; }
+    SECTION("timeout") { fake.failure = "timeout"; expected = ErrorCode::Timeout; }
+    SECTION("short write") { fake.failure = "short"; }
+    SECTION("write failure") { fake.failure = "done"; expected = ErrorCode::Ftdi; }
+    SECTION("submit failure") { fake.failure = "submit"; expected = ErrorCode::Ftdi; }
     const std::array<uint8_t, 1> tx{0x11};
     std::array<uint8_t, 1> rx{};
+    fake.readData = {0x5A};
     auto result = device->writeRead(0x49, tx, rx);
     REQUIRE_FALSE(result);
     CHECK(result.error().code == expected);
+    CHECK(result.error().message.find("unusable") == std::string::npos);
+    CHECK(fake.submitted.size() == 1);
+    CHECK(fake.resets == 1);
     CHECK(fake.writes.back() == stop());
-    CHECK(std::count(fake.writes.begin(), fake.writes.end(), start()) == 1);
-    CHECK(std::count(fake.writes.begin(), fake.writes.end(), sendByte(0x92)) <= 1);
-    if (fake.failure == "write") CHECK(result.error().message.find("STOP also failed") != std::string::npos);
+    // Stale replies were flushed and the engine resynchronized.
+    fake.failure.clear();
+    fake.readData = {0x5A};
+    REQUIRE(device->writeRead(0x49, tx, rx));
+    CHECK(rx[0] == 0x5A);
+}
+
+TEST_CASE_METHOD(Fixture, "Linux sends SPI_END once more after a USB failure", "[linux][isp]") {
+    auto device = FtdiI2c::open({});
+    REQUIRE(device);
+    fake.quiet();
+    MstarIsp isp(*device, 0x49);
+    fake.failure = "short"; // every submitted write stays short
+    const std::array<uint8_t, 1> command{0x06};
+    auto result = isp.transaction(command, {});
+    REQUIRE_FALSE(result);
+    CHECK(result.error().message.find("SPI_END also failed") != std::string::npos);
+    CHECK(fake.submitted.size() == 2); // the transaction, then SPI_END alone
+    CHECK(fake.transactions.back() == std::vector<uint8_t>{0x92, 0x12});
+}
+
+TEST_CASE_METHOD(Fixture, "Linux refuses further transfers when it cannot resynchronize", "[linux]") {
+    auto device = FtdiI2c::open({});
+    REQUIRE(device);
+    fake.quiet();
+    fake.failure = "timeout";
+    fake.restartFails = true;
+    auto first = device->write(0x49, {});
+    REQUIRE_FALSE(first);
+    CHECK(first.error().code == ErrorCode::Timeout); // the primary failure is kept
+    CHECK(first.error().message.find("unusable") != std::string::npos);
+    const auto submits = fake.submitted.size();
+    CHECK_FALSE(device->write(0x49, {}));
+    CHECK_FALSE(device->setClock(100000));
+    CHECK(fake.submitted.size() == submits);
 }
 
 TEST_CASE_METHOD(Fixture, "Linux standalone reads and address-only writes", "[linux]") {
     auto device = FtdiI2c::open({});
     REQUIRE(device);
-    fake.writes.clear();
-    fake.replies = {0};
+    fake.quiet();
     REQUIRE(device->write(0x49, {}));
-    CHECK(fake.writes == std::vector<std::vector<uint8_t>>{start(), sendByte(0x92), stop()});
-    fake.replies = {0, 0xA5};
+    CHECK(fake.transactions == Transactions{{0x92}});
+    fake.readData = {0xA5};
     std::array<uint8_t, 1> rx{};
     REQUIRE(device->read(0x49, rx));
     CHECK(rx[0] == 0xA5);
-    CHECK(fake.writes.back() == stop());
-    const auto count = fake.writes.size();
+    CHECK(fake.transactions.back() == std::vector<uint8_t>{0x93});
+    CHECK(fake.stops == 2);
+    const auto count = fake.submitted.size();
     CHECK_FALSE(device->read(0x49, {}));
     CHECK_FALSE(device->write(0x80, {}));
-    CHECK(fake.writes.size() == count);
+    CHECK(fake.submitted.size() == count);
 }
 
 TEST_CASE_METHOD(Fixture, "Linux initialization failures release all resources exactly once", "[linux]") {
@@ -352,8 +491,8 @@ TEST_CASE_METHOD(Fixture, "Linux initialization failures release all resources e
     SECTION("busy") { fake.openStatus = -5; }
     SECTION("flush") { fake.failure = "flush"; closes = 1; }
     SECTION("MPSSE mode") { fake.failure = "mode"; closes = 1; }
-    SECTION("synchronization") { fake.replies = {0, 0}; closes = 1; }
-    SECTION("synchronization timeout") { fake.replies.clear(); closes = 1; }
+    SECTION("synchronization") { fake.failure = "bad sync"; closes = 1; }
+    SECTION("synchronization timeout") { fake.failure = "sync timeout"; closes = 1; }
     auto result = FtdiI2c::open({});
     REQUIRE_FALSE(result);
     if (fake.openStatus == -5) CHECK(result.error().code == ErrorCode::DeviceBusy);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
@@ -66,13 +67,24 @@ public:
     /// ECC-off main+physical-spare data for backups. Restores ECC even on error.
     Result<void> readRawPage(uint32_t pageIndex, std::span<uint8_t> buffer);
     /// Inspect spare markers on the first two pages; never mark or remap blocks.
+    /// ECC is switched off once for the whole list. Returns the marked blocks in
+    /// list order. The others are remembered until the read configuration ends,
+    /// so eraseBlock does not read their markers again. `progress` is called
+    /// after each block.
+    Result<std::vector<uint32_t>> findBadBlocks(
+        std::span<const uint32_t> blockIndices,
+        const std::function<void(uint32_t)>& progress = {});
+    /// findBadBlocks for one block: always reads the chip.
     Result<bool> isBadBlock(uint32_t blockIndex);
 
     /// Requires configureRead; temporarily removes volatile block protection.
     /// restoreReadConfiguration also restores protection and disables writes.
     Result<void> configureWrite();
+    /// Rechecks configuration and protection; reads the markers unless this
+    /// block was already scanned.
     Result<void> eraseBlock(uint32_t blockIndex);
     /// Full pages, ascending order, in the most recently erased block only.
+    /// Relies on the checks eraseBlock made for that block.
     Result<void> programPage(uint32_t pageIndex, std::span<const uint8_t> data);
     Result<EccReport> verifyPage(uint32_t pageIndex, std::span<const uint8_t> expected);
 
@@ -92,6 +104,7 @@ private:
     uint8_t protectionWriteMask_ = 0xFF;
     std::optional<uint32_t> nextProgramPage_;
     uint32_t programEndPage_ = 0;
+    std::vector<bool> unmarked_; // blocks findBadBlocks read as good
 
     Result<uint8_t> getFeature(uint8_t featureAddress);
     Result<void> setFeature(uint8_t featureAddress, uint8_t value);
@@ -101,6 +114,10 @@ private:
     Result<void> restoreRawEcc();
     Result<void> restoreWriteConfiguration();
     Result<void> readRawSlice(uint32_t pageIndex, uint16_t column, std::span<uint8_t> data);
+    /// Runs `body` with ECC off; restores it on every path. `pageIndex` is only
+    /// used in diagnostics.
+    Result<void> withEccDisabled(uint32_t pageIndex, const std::function<Result<void>()>& body);
+    Result<void> loadAndReadCache(uint32_t pageIndex, uint16_t column, std::span<uint8_t> data);
     Result<void> checkWriteConfiguration();
     Result<void> writeEnable();
     Result<void> writeDisable();

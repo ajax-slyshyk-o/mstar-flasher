@@ -17,6 +17,8 @@ public:
     Result<void> read(uint8_t address, std::span<uint8_t> data) override;
     Result<void> writeRead(uint8_t address, std::span<const uint8_t> tx,
                            std::span<uint8_t> rx) override;
+    I2cTransferResult transfer(uint8_t address, std::span<const I2cMessage> body,
+                               std::span<const uint8_t> release) override;
 
 private:
     I2cMaster& inner_;

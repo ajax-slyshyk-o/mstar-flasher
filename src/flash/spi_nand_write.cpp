@@ -48,10 +48,7 @@ Result<void> SpiNand::restoreRawEcc() {
     return {};
 }
 
-Result<void> SpiNand::readRawSlice(uint32_t page, uint16_t column, std::span<uint8_t> data) {
-    if (!readPart_ || page >= uint64_t(readPart_->geometry.pagesPerBlock) * readPart_->geometry.blocksPerLun ||
-        uint64_t(column) + data.size() > uint64_t(readPart_->geometry.pageSize) + readPart_->geometry.oobSize)
-        return fail(ErrorCode::InvalidArgument, "Invalid raw NAND page/range");
+Result<void> SpiNand::withEccDisabled(uint32_t page, const std::function<Result<void>()>& body) {
     if (auto r = checkReadConfiguration(); !r) return r;
     auto config = getFeature(0xB0);
     if (!config) return std::unexpected(config.error());
@@ -74,13 +71,24 @@ Result<void> SpiNand::readRawSlice(uint32_t page, uint16_t column, std::span<uin
             return fail(ErrorCode::FlashProtocol, fmt::format(
                 "Failed to verify raw-read configuration for {} at page {}: B0 before={:#04x}, written={:#04x}, read={:#04x}, mask={:#04x}",
                 readPart_->model, page, *config, expected, *actual, configWriteMask_));
-        if (auto r = bus_->transaction(rowCommand(0x13, page), {}); !r) return r;
-        if (auto r = waitReady(); !r) return std::unexpected(r.error());
-        const std::array<uint8_t, 4> command{0x03, static_cast<uint8_t>(column >> 8),
-                                           static_cast<uint8_t>(column), 0};
-        return bus_->transaction(command, data);
+        return body();
     }();
     return withCleanup(result, restoreRawEcc(), "ECC restoration");
+}
+
+Result<void> SpiNand::loadAndReadCache(uint32_t page, uint16_t column, std::span<uint8_t> data) {
+    if (auto r = bus_->transaction(rowCommand(0x13, page), {}); !r) return r;
+    if (auto r = waitReady(); !r) return std::unexpected(r.error());
+    const std::array<uint8_t, 4> command{0x03, static_cast<uint8_t>(column >> 8),
+                                       static_cast<uint8_t>(column), 0};
+    return bus_->transaction(command, data);
+}
+
+Result<void> SpiNand::readRawSlice(uint32_t page, uint16_t column, std::span<uint8_t> data) {
+    if (!readPart_ || page >= uint64_t(readPart_->geometry.pagesPerBlock) * readPart_->geometry.blocksPerLun ||
+        uint64_t(column) + data.size() > uint64_t(readPart_->geometry.pageSize) + readPart_->geometry.oobSize)
+        return fail(ErrorCode::InvalidArgument, "Invalid raw NAND page/range");
+    return withEccDisabled(page, [&] { return loadAndReadCache(page, column, data); });
 }
 
 Result<void> SpiNand::readRawPage(uint32_t page, std::span<uint8_t> buffer) {
@@ -89,21 +97,51 @@ Result<void> SpiNand::readRawPage(uint32_t page, std::span<uint8_t> buffer) {
     return readRawSlice(page, 0, buffer);
 }
 
-Result<bool> SpiNand::isBadBlock(uint32_t block) {
-    if (!readPart_ || block >= readPart_->geometry.blocksPerLun || readPart_->geometry.pagesPerBlock < 2)
+Result<std::vector<uint32_t>> SpiNand::findBadBlocks(
+    std::span<const uint32_t> blocks, const std::function<void(uint32_t)>& progress) {
+    if (!readPart_ || readPart_->geometry.pagesPerBlock < 2 ||
+        std::any_of(blocks.begin(), blocks.end(),
+                    [&](uint32_t block) { return block >= readPart_->geometry.blocksPerLun; }))
         return fail(ErrorCode::InvalidArgument, "Invalid NAND block index");
-    const auto firstPage = block * readPart_->geometry.pagesPerBlock;
+    std::vector<uint32_t> marked, unmarked;
+    if (blocks.empty()) return marked;
+    const auto pagesPerBlock = readPart_->geometry.pagesPerBlock;
+    const auto column = static_cast<uint16_t>(readPart_->geometry.pageSize);
     const size_t count = readPart_->eccProfile == NandEccProfile::W25n01gv ? 2 : 1;
-    // Factory markers are on page 0; also respect page-1 markers used by NAND
-    // software. Never interpret main-area byte 0 as a marker on a used device.
-    for (uint32_t p = firstPage; p < firstPage + 2; ++p) {
-        std::array<uint8_t, 2> marker{};
-        auto bytes = std::span(marker).first(count);
-        if (auto r = readRawSlice(p, static_cast<uint16_t>(readPart_->geometry.pageSize), bytes); !r)
-            return std::unexpected(r.error());
-        if (std::any_of(bytes.begin(), bytes.end(), [](uint8_t value) { return value != 0xFF; })) return true;
-    }
-    return false;
+    auto scan = [&]() -> Result<void> {
+        for (const auto block : blocks) {
+            bool bad = false;
+            // Factory markers are on page 0; also respect page-1 markers used by NAND
+            // software. Never interpret main-area byte 0 as a marker on a used device.
+            for (uint32_t p = block * pagesPerBlock; !bad && p < block * pagesPerBlock + 2; ++p) {
+                std::array<uint8_t, 2> marker{};
+                auto bytes = std::span(marker).first(count);
+                if (auto r = loadAndReadCache(p, column, bytes); !r) return r;
+                bad = std::any_of(bytes.begin(), bytes.end(), [](uint8_t value) { return value != 0xFF; });
+            }
+            (bad ? marked : unmarked).push_back(block);
+            if (progress) progress(block);
+        }
+        // One ECC-off covers many page reads here. Do not assume every part
+        // keeps it off: read it back before trusting any of the markers.
+        auto config = getFeature(0xB0);
+        if (!config) return std::unexpected(config.error());
+        if (*config & 0x10)
+            return fail(ErrorCode::FlashProtocol, fmt::format(
+                "{} did not keep ECC off during the marker scan: B0={:#04x}", readPart_->model, *config));
+        return {};
+    };
+    if (auto r = withEccDisabled(blocks.front() * pagesPerBlock, scan); !r)
+        return std::unexpected(r.error());
+    // Trust the results only after the whole scan and the ECC restore succeeded.
+    for (const auto block : unmarked) unmarked_[block] = true;
+    return marked;
+}
+
+Result<bool> SpiNand::isBadBlock(uint32_t block) {
+    auto marked = findBadBlocks({&block, 1});
+    if (!marked) return std::unexpected(marked.error());
+    return !marked->empty();
 }
 
 Result<void> SpiNand::configureWrite() {
@@ -186,7 +224,11 @@ Result<void> SpiNand::writeEnable() {
 }
 
 Result<void> SpiNand::finishMutation(Result<void> result) {
-    result = withCleanup(result, writeDisable(), "WRDI");
+    // Where the part is known to clear WEL itself, the caller has already seen
+    // it clear and success needs no WRDI here; restoreWriteConfiguration still
+    // sends one at the end of the session.
+    if (!result || !readPart_->welClearsAfterProgramErase)
+        result = withCleanup(result, writeDisable(), "WRDI");
     if (!result) {
         writeConfigured_ = false;
         nextProgramPage_.reset();
@@ -198,9 +240,11 @@ Result<void> SpiNand::eraseBlock(uint32_t block) {
     if (!readPart_ || block >= readPart_->geometry.blocksPerLun)
         return fail(ErrorCode::InvalidArgument, "Invalid NAND erase block");
     if (auto r = checkWriteConfiguration(); !r) return r;
-    auto bad = isBadBlock(block);
-    if (!bad) return std::unexpected(bad.error());
-    if (*bad) return fail(ErrorCode::BadBlock, fmt::format("Refusing to erase marked block {}", block));
+    if (!unmarked_[block]) {
+        auto bad = isBadBlock(block);
+        if (!bad) return std::unexpected(bad.error());
+        if (*bad) return fail(ErrorCode::BadBlock, fmt::format("Refusing to erase marked block {}", block));
+    }
     nextProgramPage_.reset();
     const auto page = block * readPart_->geometry.pagesPerBlock;
     auto result = [&]() -> Result<void> {
@@ -209,6 +253,8 @@ Result<void> SpiNand::eraseBlock(uint32_t block) {
         auto status = waitReady();
         if (!status) return std::unexpected(status.error());
         if (*status & 4) return fail(ErrorCode::FlashProtocol, fmt::format("E-FAIL erasing block {}", block));
+        if (readPart_->welClearsAfterProgramErase && (*status & 2)) return fail(ErrorCode::FlashProtocol,
+            fmt::format("Erase of block {} did not run (WEL still set)", block));
         return {};
     }();
     result = finishMutation(result);
@@ -223,7 +269,9 @@ Result<void> SpiNand::programPage(uint32_t page, std::span<const uint8_t> data) 
     if (!readPart_ || data.size() != readPart_->geometry.pageSize ||
         !nextProgramPage_ || page != *nextProgramPage_ || page >= programEndPage_)
         return fail(ErrorCode::InvalidArgument, "Program full pages in ascending order in a freshly erased block");
-    if (auto r = checkWriteConfiguration(); !r) return r;
+    // Configuration and protection were read when this block was erased. A raw
+    // read that could not restore ECC since then must still stop programming.
+    if (rawEccPending_) return fail(ErrorCode::FlashProtocol, "SPI-NAND read configuration is not ready");
     std::vector<uint8_t> load{0x02, 0, 0};
     load.insert(load.end(), data.begin(), data.end());
     // 02h replaces the cache and initializes unloaded spare bytes to FF.
@@ -238,6 +286,8 @@ Result<void> SpiNand::programPage(uint32_t page, std::span<const uint8_t> data) 
         auto status = waitReady();
         if (!status) return std::unexpected(status.error());
         if (*status & 8) return fail(ErrorCode::FlashProtocol, fmt::format("P-FAIL programming page {}", page));
+        if (readPart_->welClearsAfterProgramErase && (*status & 2)) return fail(ErrorCode::FlashProtocol,
+            fmt::format("Program of page {} did not run (WEL still set)", page));
         return {};
     }();
     result = finishMutation(result);

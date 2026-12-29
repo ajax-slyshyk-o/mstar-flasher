@@ -114,7 +114,10 @@ Result<FtdiI2c> FtdiI2c::open(const ProgrammerSelector& selector) {
         if (s == "write-config-bad-gap") m.mark(2);
         if (s == "write-config-backup-later") m.failReadPage = 4 * 64 + 3;
         if (s == "write-config-preserve-later") m.failReadPage = 5 * 64 + 3;
-        if (s == "write-marker-error") m.failOpcode = 0x03;
+        if (s == "write-marker-error") m.failReadPage = 0;
+        if (s == "write-marker-once") m.failOpcode = 0x03;
+        if (s == "write-config-once") m.failConfigReadOnce = true;
+        if (s == "write-marker-later") m.failReadPage = 100 * 64;
         if (s == "write-wel") m.ignoreWren = true;
         if (s == "write-protected") m.ignoreUnlock = true;
         if (s == "write-erase-fail") m.failErase = true;
@@ -193,5 +196,10 @@ Result<void> FtdiI2c::writeRead(uint8_t, std::span<const uint8_t>, std::span<uin
         return impl_->model->transaction(impl_->pending, rx);
     }
     return impl_->reply(rx);
+}
+I2cTransferResult FtdiI2c::transfer(
+    uint8_t address, std::span<const I2cMessage> body, std::span<const uint8_t> release
+) {
+    return I2cMaster::transfer(address, body, release);
 }
 } // namespace mstar::ftdi

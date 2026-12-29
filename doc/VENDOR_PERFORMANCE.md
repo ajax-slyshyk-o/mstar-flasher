@@ -163,6 +163,15 @@ up that pass as well; the performance evidence does not justify removing it.
 
 No production source or default clock changed during this investigation.
 
+## Linux transport - 2026-12-29
+
+The libftdi backend queues each call in one write and one read. See
+[the measurements](HARDWARE.md#linux-queued-transport-on-a-w25n01gv---2026-12-29).
+Reads and marker scans improved; page program load did not, because the settle
+holds make the command stream about 128 bytes per payload byte (the vendor tool
+uses about 10). Shortening the holds is the next step for programming speed. It
+needs bench validation with the `0x7f` negative control and data comparison.
+
 ## Implemented batching and bench validation
 
 The Windows backend now keeps LibMPSSE for channel initialization/lifetime and
@@ -192,7 +201,9 @@ Hardware testing exposed two requirements hidden by bytewise USB round trips:
 - The already active target NACKs `MSTAR` as an unrecognized command while
   acknowledging normal ISP commands. After an activation NACK, `enter()`
   now requires an acknowledged `0x20` status transaction returning exactly
-  idle `0xC0`. Other status values and transfer failures still fail entry.
+  idle `0xC0`. Other status values and transfer failures still fail entry
+  (since 2026-12-29, `0x80` first gets a `SPI_END` to close the open
+  transaction).
   It does not ignore data NACKs or retry the activation string. The status
   command is described in the [ISP protocol notes](https://linux-chenxing.org/isp/).
 

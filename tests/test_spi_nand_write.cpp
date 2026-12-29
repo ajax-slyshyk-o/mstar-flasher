@@ -356,6 +356,144 @@ TEST_CASE("Raw-read recovery retains the original disabled ECC setting", "[nand_
     CHECK(bus.config == 0);
 }
 
+TEST_CASE("A marker scan switches ECC off once and spares erase a second read", "[nand_write]") {
+    NandModel bus;
+    small(bus);
+    bus.mark(2);
+    SpiNand nand(bus);
+    REQUIRE(nand.configureRead(bus.part));
+    const std::array<uint32_t, 4> blocks{0, 1, 2, 3};
+    std::vector<uint32_t> seen;
+    bus.commands.clear();
+    auto marked = nand.findBadBlocks(blocks, [&](uint32_t block) { seen.push_back(block); });
+    REQUIRE(marked);
+    CHECK(*marked == std::vector<uint32_t>{2});
+    CHECK(seen == std::vector<uint32_t>{0, 1, 2, 3});
+    CHECK(count(bus, 0x1F) == 2); // ECC off, ECC back on
+    CHECK(count(bus, 0x13) == 7); // two pages per good block, one for the marked one
+    CHECK(bus.config == 0x10);
+    REQUIRE(nand.configureWrite());
+    bus.commands.clear();
+    REQUIRE(nand.eraseBlock(1));
+    CHECK(count(bus, 0x13) == 0);
+    CHECK(count(bus, 0x1F) == 0);
+    bus.commands.clear();
+    CHECK_FALSE(nand.eraseBlock(2)); // a marked block is read again, and refused
+    CHECK(count(bus, 0xD8) == 0);
+    // Ending the read session forgets the scan.
+    REQUIRE(nand.configureRead(bus.part));
+    REQUIRE(nand.configureWrite());
+    bus.commands.clear();
+    REQUIRE(nand.eraseBlock(1));
+    CHECK(count(bus, 0x13) == 2);
+    REQUIRE(nand.restoreReadConfiguration());
+}
+
+TEST_CASE("A part that turns ECC back on during a marker scan is rejected", "[nand_write]") {
+    NandModel bus;
+    small(bus);
+    SpiNand nand(bus);
+    REQUIRE(nand.configureRead(bus.part));
+    bus.eccReturnsAfterRead = true;
+    const std::array<uint32_t, 2> blocks{0, 1};
+    auto marked = nand.findBadBlocks(blocks);
+    REQUIRE_FALSE(marked);
+    CHECK(marked.error().message.find("did not keep ECC off") != std::string::npos);
+    CHECK(bus.config == 0x10);
+    REQUIRE(nand.restoreReadConfiguration());
+}
+
+TEST_CASE("A scan that cannot restore ECC is not remembered", "[nand_write]") {
+    NandModel bus;
+    small(bus);
+    SpiNand nand(bus);
+    REQUIRE(nand.configureRead(bus.part));
+    bus.failRawRestore = true;
+    const std::array<uint32_t, 2> blocks{0, 1};
+    CHECK_FALSE(nand.findBadBlocks(blocks));
+    bus.failRawRestore = false;
+    REQUIRE(nand.restoreReadConfiguration());
+    REQUIRE(nand.configureRead(bus.part));
+    REQUIRE(nand.configureWrite());
+    bus.commands.clear();
+    REQUIRE(nand.eraseBlock(0));
+    CHECK(count(bus, 0x13) == 2);
+    REQUIRE(nand.restoreReadConfiguration());
+}
+
+TEST_CASE("Only parts with a checked datasheet rely on WEL clearing itself", "[nand_write]") {
+    for (const auto& part : builtinFlashTable()) {
+        INFO(part.model);
+        CHECK(part.welClearsAfterProgramErase == (part.model == "W25N01GV"));
+    }
+}
+
+TEST_CASE("A programmed page skips WRDI only where WEL is known to clear", "[nand_write]") {
+    const auto profile = GENERATE(NandEccProfile::Gd5f2gm7, NandEccProfile::Gd5f1gm9,
+        NandEccProfile::W25n01gv, NandEccProfile::W25n01kv, NandEccProfile::W25n02kv);
+    NandModel bus;
+    bus.select(profile);
+    small(bus);
+    SpiNand nand(bus);
+    REQUIRE(nand.configureRead(bus.part));
+    REQUIRE(nand.configureWrite());
+    REQUIRE(nand.eraseBlock(0));
+    bus.commands.clear();
+    std::array<uint8_t, 16> data{};
+    REQUIRE(nand.programPage(0, data));
+    std::vector<uint8_t> opcodes;
+    for (const auto& command : bus.commands) opcodes.push_back(command[0]);
+    // The WEL check follows WREN; the model stays busy for one poll after execute.
+    auto expected = bus.part.vendor == "GigaDevice"
+        ? std::vector<uint8_t>{0x02, 0x06, 0x0F, 0x10, 0x0F, 0x0F}
+        : std::vector<uint8_t>{0x06, 0x0F, 0x02, 0x10, 0x0F, 0x0F};
+    if (profile != NandEccProfile::W25n01gv) expected.insert(expected.end(), {0x04, 0x0F});
+    CHECK(opcodes == expected);
+    REQUIRE(nand.restoreReadConfiguration());
+    CHECK_FALSE(bus.wel);
+}
+
+TEST_CASE("An erase or program that never runs is detected through WEL", "[nand_write]") {
+    NandModel bus;
+    bus.select(NandEccProfile::W25n01gv);
+    small(bus);
+    SpiNand nand(bus);
+    REQUIRE(nand.configureRead(bus.part));
+    REQUIRE(nand.configureWrite());
+    Result<void> result;
+    SECTION("erase") {
+        bus.ignoreMutation = true;
+        result = nand.eraseBlock(0);
+    }
+    SECTION("program") {
+        REQUIRE(nand.eraseBlock(0));
+        bus.ignoreMutation = true;
+        std::array<uint8_t, 16> data{};
+        result = nand.programPage(0, data);
+    }
+    REQUIRE_FALSE(result);
+    CHECK(result.error().message.find("WEL still set") != std::string::npos);
+    CHECK_FALSE(bus.wel);
+    REQUIRE(nand.restoreReadConfiguration());
+}
+
+TEST_CASE("Programming stops while ECC restoration is pending", "[nand_write]") {
+    NandModel bus;
+    small(bus);
+    SpiNand nand(bus);
+    REQUIRE(nand.configureRead(bus.part));
+    REQUIRE(nand.configureWrite());
+    REQUIRE(nand.eraseBlock(0));
+    bus.failRawRestore = true;
+    CHECK_FALSE(nand.isBadBlock(1));
+    bus.commands.clear();
+    std::array<uint8_t, 16> data{};
+    CHECK_FALSE(nand.programPage(0, data));
+    CHECK(bus.commands.empty());
+    bus.failRawRestore = false;
+    REQUIRE(nand.restoreReadConfiguration());
+}
+
 namespace {
 struct RetryFixture {
     NandModel bus;

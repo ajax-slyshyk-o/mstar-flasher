@@ -171,11 +171,17 @@ run_read(config-ignored 1 "${TEST_ROOT}/preserved.bin" --serial config-ignored -
 expect_error("Failed to enable/verify")
 expect_error("I2C W 0x49: 24 -> OK")
 expect_hex("${TEST_ROOT}/preserved.bin" "6b656570206d65")
-run_read(config-write-error 1 "${TEST_ROOT}/preserved.bin" --serial config-write-error --size 8 --trace-i2c)
+run_read(config-write-error 1 "${TEST_ROOT}/preserved.bin" --serial config-write-error --size 8 --trace-i2c
+    --identify-attempts 1)
 expect_error("injected configuration write error")
 expect_error("I2C W 0x49: 10 1F B0 01 -> OK")
 expect_error("I2C W 0x49: 24 -> OK")
 expect_hex("${TEST_ROOT}/preserved.bin" "6b656570206d65")
+
+# The same transient failure is retried by default.
+run_read(config-write-retried 0 "${TEST_ROOT}/retried.bin" --serial config-write-error --size 8)
+expect_error("Setup attempt 1 of 3 failed")
+expect_hex("${TEST_ROOT}/retried.bin" "0001020304050607")
 
 # Restoring the flash is attempted on output-open failure, even with stay-in-isp.
 run_read(config-open-error 1 "${TEST_ROOT}/directory" --serial config-disabled --size 8 --trace-i2c --stay-in-isp)

@@ -252,7 +252,8 @@ int runRead(
         return 1;
     }
 
-    if (auto result = nand.configureRead(*part); !result) {
+    const auto configure = [&] { return nand.configureRead(*part); };
+    if (auto result = mstar::app::retrySetup(isp, serdbInit, identifyAttempts, configure); !result) {
         fmt::println(stderr, "Failed to configure ECC-checked read: {}", result.error().message);
         maybeLeaveIsp();
         return 1;
@@ -480,7 +481,7 @@ int main(int argc, char** argv) {
     read->add_flag("--serdb-init", readSerdbInit,
         "EXPERIMENTAL: unlock the SoC debug port (SERDB sequence at I2C 0x59) before ISP activation");
     read->add_option("--identify-attempts", readIdentifyAttempts,
-        "Flash identification tries, re-entering ISP between them (1 disables retry)")
+        "Tries for identification and read-only setup, re-entering ISP between them (1 disables retry)")
         ->default_val(3)->check(CLI::Range(1, 20));
     read->callback([] {
         std::exit(runRead(

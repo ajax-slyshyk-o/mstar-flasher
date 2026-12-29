@@ -1,5 +1,68 @@
 # Hardware acceptance
 
+## Target console shares the ISP data line - 2026-12-29
+
+Same board and session as below. ISP commands were refused intermittently, mostly
+in the runs that followed the previous run's ISP exit (which resets the target).
+
+- With `SCL` and `SDA` released and nothing sent, `AD2` (SDA input) toggled about
+  1,060 times in 36 ms while the programmer's output `AD1` stayed high. Sampled
+  at 461.5 kHz it decoded as 115200 8N1 text: the target's serial console.
+- 40 two-page `read` runs in a row: 22 failed with a NACK on `SPI_END` or on the
+  next command. The ISP then stayed busy (status `0x80`) until a `SPI_END` was
+  accepted, so identification retry and ISP exit failed too.
+- Activating right after an ISP exit failed in 29-30 of 30 sessions. A fixed
+  wait helped at some delays and not others (100 ms after activation: 0 of 30
+  with a 0-300 ms gap after the exit, 29 of 30 with a 500 ms gap), which fits
+  bursts of boot messages rather than an ISP settling time.
+- 640 page reads inside one established session: no failures in 2,560
+  transactions.
+- After roughly 800 rapid reset cycles of testing, the bootloader began printing
+  `Skipping bad block 0x...` without pause, at addresses far beyond the 128 MiB
+  chip. An unused address (`0x7f`) was then ACKed by about 30% of probes, status
+  reads were random, and 30 attempts to send the ISP reset changed nothing. A
+  power cycle is needed. No program or erase command had been sent.
+
+Later the same day, after a power cycle and with the console quiet, the user ran
+a full `erase` with the new transport: 1,024 of 1,024 blocks erased, marker scan
+17.5 s, erase 18.7 s, 36 s in total. Pages sampled at six offsets read back blank
+with clean ECC. The run just before it had failed at ECC read setup with an
+address NACK and issued no erase command; that step is now retried (unit tests
+only). Page programming is still unverified on hardware.
+
+This probably explains the earlier noisy JEDEC IDs, but that was not tested
+directly. The repeated `SPI_END` and the open-transaction recovery on entry are
+covered by unit tests only; they have not run on hardware.
+
+## Linux queued transport on a W25N01GV - 2026-12-29
+
+The Linux backend now settles SDA before sampling (as Windows does) and sends
+each call, including a whole SPI transaction, as one USB write and one read.
+The connected board identifies as `EF AA 21` (W25N01GV). FT2232C/D, 100 kHz
+unless noted. "Old" is commit `8032188`.
+
+| Check | Old | New |
+| --- | --- | --- |
+| Unused address `0x7f` | ACK (false) | NACK; `0x10` also NACKs |
+| `erase --dry-run`, 1024 blocks | 66.5 s | 16.9 s |
+| `read` / `verify`, 32 KiB | 6.29 / 6.28 s | 4.50 / 4.52 s, identical bytes |
+| 2 KiB page-buffer load (`02h`) | 381 ms | 393 ms |
+| 2 KiB page-buffer readback | 382 ms | 272 ms |
+
+- 100 load/readback rounds at 100 kHz and 100 at 400 kHz had no mismatches or
+  errors (`02h` then `03h`; no program-execute was sent). At 400 kHz load was
+  341 ms and readback 199 ms.
+- A forced missing reply byte timed out after 1 s, MPSSE resynchronized and the
+  next transfers worked (3 of 3).
+- `i2c-test` at `0x49` now reports a NACK at data byte 0: the address is ACKed,
+  but the ISP refuses the dummy `00`.
+- **These checks ran no erase or program command.** A later full erase is noted
+  above; programming with the new transport is still unverified.
+
+Page load did not get faster: each payload byte is 128 bytes of MPSSE commands,
+mostly the settle holds, so about 263 KB crosses USB per page. USB round trips
+on this host are only about 0.2 ms, so removing them gains little for bulk data.
+
 ## Linux release build: identification returns noise - 2026-12-03
 
 `erase` (and then `probe`) on the Linux release build, with the board connected as

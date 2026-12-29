@@ -6,6 +6,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 #include "mstar/flash/flash_table.hpp"
 #include "mstar/flash/spi_bus.hpp"
@@ -22,6 +23,8 @@ public:
     bool wel = false;
     bool ignoreWren = false, ignoreUnlock = false, ignoreProtectionRestore = false;
     bool failErase = false, failProgram = false, corruptVerify = false;
+    bool ignoreMutation = false; // erase/execute lost: nothing happens, WEL stays set
+    bool eccReturnsAfterRead = false; // a part that re-enables ECC on every PAGE READ
     bool failRawRestore = false, backupDrift = false, uncorrectable = false;
     bool ignoreRawDisable = false;
     bool stuckBusy = false;
@@ -31,6 +34,7 @@ public:
     std::optional<uint8_t> rawRestoreReadback;
     bool failureAfterEffect = false;
     bool failureUsed = false;
+    bool failConfigReadOnce = false;
     unsigned erases = 0, programs = 0;
     unsigned garbageIdSkip = 0; // good ID reads before the noisy ones begin
     unsigned garbageIds = 0; // number of leading JEDEC ID reads that return noise
@@ -96,6 +100,7 @@ private:
         case 0x0F:
             if (tx.size() != 2 || rx.size() != 1) return failure("invalid GET FEATURE");
             if (tx[1] == 0xB0) {
+                if (std::exchange(failConfigReadOnce, false)) return failure("injected configuration read failure");
                 rx[0] = config;
                 if (rawCacheRead && rawRestoreReadback) {
                     rx[0] = *rawRestoreReadback;
@@ -136,6 +141,7 @@ private:
             status = uncorrectable && (config & 0x10) ? 0x20 : 0;
             wel = false;
             programLoaded = false;
+            if (eccReturnsAfterRead) config |= 0x10;
             break;
         case 0x03: {
             if (tx.size() != 4) return failure("invalid CACHE READ");
@@ -147,6 +153,7 @@ private:
         }
         case 0xD8: {
             if (tx.size() != 4 || !wel || protection) return failure("erase without WEL or unlocked flash");
+            if (ignoreMutation) break;
             ++erases;
             const auto block = row() / part.geometry.pagesPerBlock;
             if (!failErase) {
@@ -169,6 +176,7 @@ private:
             break;
         case 0x10: {
             if (tx.size() != 4 || !wel || protection || !programLoaded) return failure("execute without valid loaded data/WEL");
+            if (ignoreMutation) break;
             ++programs;
             const auto page = row();
             status = failProgram || !erased.contains(page / part.geometry.pagesPerBlock) ? 8 : 0;
