@@ -116,7 +116,7 @@ TEST_CASE("MstarIsp::transaction reports SPI_END failure after a successful tran
     REQUIRE_FALSE(result);
     CHECK(result.error().code == ErrorCode::I2cNack);
     CHECK(result.error().message == "SPI_END failed: mock write NACK");
-    CHECK(i2c.writeCalls == 3); // the refused SPI_END is offered again
+    CHECK(i2c.writeCalls == 2);
     CHECK(i2c.transactions.back().tx == std::vector<uint8_t>{0x12});
 }
 
@@ -142,11 +142,8 @@ TEST_CASE("MstarIsp::transaction retains the transfer error when SPI_END also fa
     REQUIRE_FALSE(result);
     CHECK(result.error().code == expected);
     CHECK(result.error().message == message + "; SPI_END also failed: mock write NACK");
-    CHECK(i2c.writeCalls == 3);
+    CHECK(i2c.writeCalls == 2);
     CHECK(i2c.transactions.back().tx == std::vector<uint8_t>{0x12});
-    // Only the release is repeated, never a payload.
-    for (std::size_t i = 1; i < i2c.transactions.size(); ++i)
-        CHECK(i2c.transactions[i].tx != std::vector<uint8_t>{0x10, 0x9F});
 }
 
 TEST_CASE("MstarIsp::transaction with empty rx skips the SPI read step", "[isp]") {
@@ -165,7 +162,7 @@ TEST_CASE("MstarIsp::transaction with empty rx skips the SPI read step", "[isp]"
 }
 
 TEST_CASE("MstarIsp accepts an activation NACK only after confirming idle ISP status", "[isp]") {
-    const auto status = GENERATE(uint8_t{0xC0}, uint8_t{0}, uint8_t{0xFF});
+    const auto status = GENERATE(uint8_t{0xC0}, uint8_t{0x80}, uint8_t{0}, uint8_t{0xFF});
     MockI2cMaster i2c;
     MstarIsp isp(i2c, 0x4A);
     i2c.failNextWrite = true;
@@ -178,42 +175,6 @@ TEST_CASE("MstarIsp accepts an activation NACK only after confirming idle ISP st
     CHECK(i2c.transactions[1].tx == std::vector<uint8_t>{0x20});
     CHECK(i2c.transactions[1].address == 0x4A);
     CHECK(i2c.writeCalls == 1); // no activation retry
-}
-
-TEST_CASE("MstarIsp::enter closes a transaction left open before giving up", "[isp]") {
-    const auto after = GENERATE(uint8_t{0xC0}, uint8_t{0x80});
-    MockI2cMaster i2c;
-    MstarIsp isp(i2c, 0x4A);
-    i2c.failNextWrite = true; // activation is refused while SPI CS is asserted
-    i2c.queueResponse({0x80});
-    i2c.queueResponse({after});
-    auto result = isp.enter();
-    CHECK(result.has_value() == (after == 0xC0));
-    REQUIRE(i2c.transactions.size() == 4);
-    CHECK(i2c.transactions[2].tx == std::vector<uint8_t>{0x12});
-    CHECK(i2c.transactions[3].tx == std::vector<uint8_t>{0x20});
-    CHECK(i2c.writeCalls == 2); // the refused activation and one SPI_END
-}
-
-TEST_CASE("MstarIsp::transaction gives up on SPI_END after a bounded number of tries", "[isp]") {
-    class Refusing final : public I2cMaster {
-    public:
-        int ends = 0;
-        Result<void> setClock(uint32_t) override { return {}; }
-        Result<void> write(uint8_t, std::span<const uint8_t> data) override {
-            if (data.size() != 1 || data[0] != 0x12) return {};
-            ++ends;
-            return std::unexpected(Error{ErrorCode::I2cNack, "refused"});
-        }
-        Result<void> read(uint8_t, std::span<uint8_t>) override { return {}; }
-        Result<void> writeRead(uint8_t, std::span<const uint8_t>, std::span<uint8_t>) override { return {}; }
-    } i2c;
-    MstarIsp isp(i2c);
-    const std::array<uint8_t, 1> tx{0x06};
-    auto result = isp.transaction(tx, {});
-    REQUIRE_FALSE(result);
-    CHECK(result.error().message == "SPI_END failed: refused");
-    CHECK(i2c.ends == 11);
 }
 
 TEST_CASE("MstarIsp preserves activation and status-transfer failures", "[isp]") {

@@ -11,21 +11,18 @@
 #include <libmpsse_i2c.h>
 
 #include "ftdi_device.hpp"
-#include "mpsse.hpp"
 
 namespace mstar::ftdi {
 namespace {
-using mpsse::appendReadByte;
-using mpsse::appendStart;
-using mpsse::appendStop;
-using mpsse::appendWriteByte;
-
 constexpr uint32_t kDefaultClockHz = 100000;
 constexpr UCHAR kLatencyTimerMs = 16;
 constexpr DWORD kIoTimeoutMs = 1000;
 constexpr std::size_t kMaxBatchBytes = 1024;
 constexpr std::size_t kControlBytes = 16;
 constexpr std::size_t kCheckedPrefixBytes = 4;
+// Preserve settling time that the bytewise USB round trips used to provide.
+// Without these holds, this FT2232D board returns false ACKs / EF 7F 7F IDs.
+constexpr int kSettleGpioWrites = 20;
 
 std::string hexByte(uint8_t value) {
     char buf[8];
@@ -37,6 +34,42 @@ Error ftdiError(ErrorCode code, const char* what, FT_STATUS status) {
     return Error{code, std::string(what) + " failed with status " + std::to_string(status)};
 }
 
+// Match the existing LibMPSSE/Linux pin assignment and GPIO timing:
+// AD0=SCL, AD1=SDA output, AD2=SDA input, AD4 held low.
+// Use only FT2232D-compatible two-phase commands.
+void gpio(std::vector<uint8_t>& command, uint8_t value, uint8_t direction, int count = 1) {
+    for (int i = 0; i < count; ++i)
+        command.insert(command.end(), {0x80, value, direction});
+}
+
+void appendStart(std::vector<uint8_t>& command) {
+    // Raise SDA with SCL low first, including before a repeated START.
+    gpio(command, 0, 0x11);
+    gpio(command, 2, 0x13);
+    gpio(command, 3, 0x13, 10);
+    gpio(command, 1, 0x13, 20);
+    gpio(command, 0, 0x13);
+}
+
+void appendWriteByte(std::vector<uint8_t>& command, uint8_t value) {
+    command.insert(command.end(), {
+        0x80, 2, 0x13, 0x13, 7, value});
+    // Keep the last data bit stable as SCL falls, then release SDA and let
+    // it settle before sampling the slave ACK on AD2.
+    gpio(command, (value & 1) ? 2 : 0, 0x13, kSettleGpioWrites);
+    gpio(command, 0, 0x11, kSettleGpioWrites);
+    command.insert(command.end(), {0x22, 0});
+}
+
+void appendReadByte(std::vector<uint8_t>& command, bool last) {
+    command.insert(command.end(), {
+        0x80, 0, 0x11, 0x22, 7,
+        0x80, 0, static_cast<uint8_t>(last ? 0x11 : 0x13),
+        0x13, 0, static_cast<uint8_t>(last ? 0xFF : 0),
+        0x80, 0, 0x11});
+    // Hold SCL low after releasing the master ACK before the next byte.
+    gpio(command, 0, 0x11, kSettleGpioWrites);
+}
 } // namespace
 
 struct FtdiI2c::Impl {
@@ -187,7 +220,10 @@ struct FtdiI2c::Impl {
         // uncertain command stream.
         if (!usable) return result;
         std::vector<uint8_t> command;
-        appendStop(command);
+        gpio(command, 0, 0x11); // lower SCL before driving SDA for STOP
+        for (uint8_t value : {uint8_t{0}, uint8_t{1}, uint8_t{3}})
+            gpio(command, value, 0x13, 10);
+        gpio(command, 3, 0x10); // release SCL/SDA, retain AD4 low
         if (auto stop = send(command); !stop) {
             if (result) return stop;
             result.error().message += "; STOP also failed: " + stop.error().message;
@@ -294,12 +330,6 @@ Result<void> FtdiI2c::writeRead(
     auto result = impl_->writePhase(address, tx);
     if (result) result = impl_->readPhase(address, rx);
     return impl_->finish(result);
-}
-
-I2cTransferResult FtdiI2c::transfer(
-    uint8_t address, std::span<const I2cMessage> body, std::span<const uint8_t> release
-) {
-    return I2cMaster::transfer(address, body, release);
 }
 
 } // namespace mstar::ftdi

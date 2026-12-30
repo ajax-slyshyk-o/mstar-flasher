@@ -11,10 +11,7 @@ plan.
 
 Hardware-independent `mstar-core` library with ISP/SPI-NAND logic and offline
 unit tests. On Windows, LibMPSSE initializes the FTDI channel and bounded D2XX
-batches carry data while checking every address/data ACK. Linux uses libftdi1/libusb
-and sends each SPI transaction as one USB write and one read, checking every ACK
-afterwards. Reads and marker scans have been checked on a W25N01GV board; erase
-and program with this transport have not been run on hardware yet.
+batches carry data while checking every address/data ACK. Linux uses libftdi1/libusb.
 The Windows transport has passed matching 8 KiB reads and ECC-checked verification
 on a W25N02KV, plus an unused-address NACK check. Full dumps, physical programming,
 and logic-analyzer acceptance remain pending. See the

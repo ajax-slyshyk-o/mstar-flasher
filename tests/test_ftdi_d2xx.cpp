@@ -13,14 +13,13 @@
 #include "mstar/transport/ftdi/ftdi_i2c.hpp"
 #include "mstar/isp/mstar_isp.hpp"
 #include "ftdi_device.hpp"
-#include "mpsse_model.hpp"
 
 // Exercise the production transport with an MPSSE interpreter and injected
 // driver failures, without vendor DLLs or hardware.
 using namespace mstar;
 using mstar::ftdi::FtdiI2c;
 namespace {
-struct Fake : mstar::test::MpsseModel {
+struct Fake {
     DWORD channels = 1;
     DWORD openedChannel = 99;
     FT_STATUS openStatus = FT_OK;
@@ -39,9 +38,106 @@ struct Fake : mstar::test::MpsseModel {
     int resets = 0;
     std::vector<std::vector<uint8_t>> writes;
     std::vector<DWORD> reads;
+    std::deque<uint8_t> replies;
+    std::deque<uint8_t> ackScript; // default ACK; bit 0 is the sampled SDA
+    std::deque<uint8_t> readData;
+    std::vector<uint8_t> transmitted;
+    std::vector<bool> masterNacks;
+    std::vector<std::vector<uint8_t>> transactions;
+    std::vector<char> events;
+    unsigned starts = 0, stops = 0;
+    unsigned releasedGpioWrites = 0;
+    uint8_t pins = 3, directions = 0x10;
     int failWriteAt = -1, shortWriteAt = -1, oversizedWriteAt = -1;
     int failReadAt = -1, shortReadAt = -1, oversizedReadAt = -1;
 
+    void gpio(uint8_t value, uint8_t direction) {
+        // Pin states while SDA is released reflect the external pull-up.
+        const auto next = static_cast<uint8_t>((value & direction) | (~direction & 3));
+        if ((pins & 1) && (next & 1)) {
+            if ((pins & 2) && !(next & 2)) {
+                ++starts;
+                events.push_back('S');
+                transactions.emplace_back();
+            }
+            if (!(pins & 2) && (next & 2)) {
+                ++stops;
+                events.push_back('P');
+            }
+        }
+        pins = next;
+        directions = direction;
+        if (!(next & 1) && !(direction & 2)) ++releasedGpioWrites;
+        else releasedGpioWrites = 0;
+        CHECK((direction & 4) == 0); // AD2 must remain input
+        CHECK((direction & 0x10) != 0);
+        CHECK((value & 0x10) == 0);
+    }
+
+    void interpret(const std::vector<uint8_t>& command) {
+        for (std::size_t i = 0; i < command.size();) {
+            const auto opcode = command[i++];
+            switch (opcode) {
+            case 0x80: {
+                REQUIRE(i + 2 <= command.size());
+                const auto value = command[i++], direction = command[i++];
+                gpio(value, direction);
+                break;
+            }
+            case 0x13: {
+                REQUIRE(i + 2 <= command.size());
+                const auto bits = command[i++] + 1;
+                const auto value = command[i++];
+                releasedGpioWrites = 0;
+                REQUIRE((pins & 1) == 0); // all clock commands start/end low
+                if (bits == 8) {
+                    REQUIRE((directions & 2) != 0);
+                    transmitted.push_back(value);
+                    REQUIRE_FALSE(transactions.empty());
+                    transactions.back().push_back(value);
+                    events.push_back('W');
+                    pins = static_cast<uint8_t>((value & 1) ? 2 : 0);
+                } else {
+                    REQUIRE(bits == 1);
+                    const bool nack = (value & 0x80) != 0;
+                    masterNacks.push_back(nack);
+                    if (nack) CHECK((directions & 2) == 0); // release, never drive NACK high
+                    else CHECK((directions & 2) != 0);
+                    pins = nack ? 2 : 0;
+                }
+                break;
+            }
+            case 0x22: {
+                REQUIRE(i < command.size());
+                const auto bits = command[i++] + 1;
+                REQUIRE((pins & 1) == 0);
+                REQUIRE((directions & 2) == 0); // release SDA for ACK and data
+                if (bits == 1) {
+                    const auto ack = ackScript.empty() ? uint8_t{0} : ackScript.front();
+                    if (!ackScript.empty()) ackScript.pop_front();
+                    // Model the observed slow SDA release: sampling too soon
+                    // masks NACKs as ACKs. This regresses the former bytewise
+                    // implementation's false ACK at the unused address 0x7f.
+                    replies.push_back(releasedGpioWrites >= 20 ? ack : 0);
+                } else {
+                    REQUIRE(bits == 8);
+                    REQUIRE_FALSE(readData.empty());
+                    // Back-to-back bytes need settling after master ACK.
+                    replies.push_back(releasedGpioWrites >= 20 ? readData.front() : 0x7F);
+                    readData.pop_front();
+                    events.push_back('R');
+                }
+                releasedGpioWrites = 0;
+                pins = 2; // SCL low, released SDA
+                break;
+            }
+            case 0x87:
+                break;
+            default:
+                FAIL("Unexpected/unsupported MPSSE opcode " << unsigned(opcode));
+            }
+        }
+    }
 } fake;
 
 struct Fixture {

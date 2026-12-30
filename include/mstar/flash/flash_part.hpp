@@ -34,12 +34,6 @@ struct FlashPart {
     uint32_t eccStepSize;
     uint32_t eccStrength;
     NandEccProfile eccProfile = NandEccProfile::Unknown;
-
-    // Shortcuts apply only to a part whose datasheet has been checked for that
-    // behaviour. Never infer them from the vendor or family.
-    /// WEL reads 0 again once a program or erase has run. The completion status
-    /// read then replaces WRDI and also shows that the command ran.
-    bool welClearsAfterProgramErase = false;
 };
 
 } // namespace mstar

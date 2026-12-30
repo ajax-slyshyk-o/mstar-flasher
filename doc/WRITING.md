@@ -56,10 +56,9 @@ There is no raw/OOB programming command yet.
 ./build/linux/mstar-cli erase --serial ggggggggA
 ```
 
-`erase` identifies the part (requiring a second matching JEDEC response), reads
-the bad-block markers of **every** block, then clears volatile block protection
-and erases block by block. There is no confirmation prompt and no backup: use
-`read` first if the contents matter.
+`erase` identifies the part (requiring a second matching JEDEC response),
+clears volatile block protection and erases block by block. There is no
+confirmation prompt and no backup: use `read` first if the contents matter.
 Blocks with a bad-block marker (see the marker rules below) are **skipped, never
 erased**, since erasing would destroy the factory defect record; their numbers
 are listed and the command still succeeds. An unreadable marker, E-FAIL, WEL or
@@ -72,13 +71,13 @@ every exit path.
 
 ### Unreliable identification
 
-`read`, `write`, `verify` and `erase` retry **identification and the read-only
-setup after it** (ECC read configuration and the bad-block marker scan): on a
-failure they re-enter ISP and try again, up to `--identify-attempts N` times
-(default 3; `1` disables retry; 200 ms between tries). Nothing destructive is
-sent before these steps succeed, and erase/program commands are never retried.
-`write`/`verify`/`erase` additionally require a second matching ID read inside
-each identification attempt.
+`read`, `write`, `verify` and `erase` retry **identification only**: when the JEDEC
+ID is unknown or inconsistent they re-enter ISP and try again, up to
+`--identify-attempts N` times (default 3; `1` disables retry; 200 ms between
+tries). Only reset/ID/feature reads are repeated, so nothing destructive can be
+sent before a part has been identified; erase/program commands are never
+retried. `write`/`verify`/`erase` additionally require a second matching ID read
+inside each attempt. After the last failure the error lists the attempt count.
 
 `--serdb-init` (all of the above and `probe`) is **experimental** and off by
 default. Before the `MSTAR` string it sends the `SERDB` debug-port unlock that
@@ -86,21 +85,6 @@ microsnander's `sigmastar.c` sends to I2C `0x59`, unless `0x59` already ACKs a
 one-byte read. The outcome is printed as `Debug port: ...`; a failed unlock is
 reported but does not stop activation. It has not yet been shown to help on the
 bench.
-
-### The target's console shares the data line
-
-On the bench board, the programmer's SDA input also carries the target's serial
-console. While the target prints (boot messages in particular), commands are
-refused, and ACK checks cannot detect data bytes that the console corrupted.
-Leaving ISP resets the target, so a command run straight after another one meets
-those boot messages. **Do not write or erase while the console is active:** a
-corrupted address would not necessarily be refused. The tool does not detect
-this yet. See [HARDWARE.md](HARDWARE.md) for the measurements.
-
-A refused `SPI_END` leaves the ISP busy (status `0x80`), refusing activation and
-exit. The tool offers `SPI_END` again for a short time, and on entry closes a
-transaction that an earlier run left open. It still reports the original failure
-and never repeats a payload.
 
 Progress is flushed to stderr during marker checks, any backup creation and
 comparison, preserved-tail reads, programming and image verification. Each stage reports completed
@@ -167,10 +151,8 @@ does not add vendor-specific CIS generation, bad-block remapping or OOB formats.
 1. Load the image into memory so later file changes cannot alter the operation.
 2. Identify a supported part and require a second matching JEDEC response.
 3. Validate the range and configure ECC/per-page reads.
-4. Check spare-area bad-block markers across the entire requested range, with
-   ECC switched off once for the whole scan. ECC is read back at the end of the
-   scan; if the part did not keep it off, the results are rejected. A marked or
-   unreadable block aborts before any erase or program.
+4. Check spare-area bad-block markers across the entire requested range. A
+   marked or unreadable block aborts before any erase or program.
 5. When `--backup` is supplied, read every source page with ECC checking, then
    save its raw main+OOB bytes. Finish and close the backup, reopen it, and
    compare it with a second raw read. A mismatch or any file/read error prevents
@@ -179,11 +161,9 @@ does not add vendor-specific CIS generation, bad-block remapping or OOB formats.
    No ECC placeholders are permitted in this workflow.
 6. Unless this is a dry run, temporarily clear volatile block-protection bits
    and verify the change. Hardware protection and OTP locks are not bypassed.
-7. For each block, check configuration and protection, erase it, and program
-   full pages in ascending order. Markers already scanned in step 4 are not read
-   again, and pages do not re-read configuration or protection. Check WEL before
-   mutation and E-FAIL/P-FAIL after completion. Do not retry failed
-   erase/program commands: the device may already have acted.
+7. Recheck each block's markers, erase it, and program full pages in ascending
+   order. Check WEL before mutation and E-FAIL/P-FAIL after completion. Do not
+   retry failed erase/program commands: the device may already have acted.
 8. Read back the complete image range through ECC and compare every byte.
 9. Disable writes, restore changed protection/ECC/read-mode settings, then exit
    ISP unless requested otherwise. Cleanup failures make the command fail.
@@ -281,16 +261,6 @@ Winbond KV program/erase instructions and initial-invalid-block sections.
 The commands are WREN `06h`, WRDI `04h`, load `02h`, execute `10h`, erase `D8h`.
 GigaDevice uses load then WREN; Winbond uses WREN then load. Block protection is
 handled per family, preserving register locks and hardware write-protect control.
-
-### Per-part shortcuts
-
-A shortcut is enabled only for a part whose datasheet was checked for it, via a
-flag in the flash table. It is never inferred from vendor or family.
-
-- `welClearsAfterProgramErase` (W25N01GV only): the chip clears WEL when a
-  program or erase finishes, so the completion status read replaces WRDI and its
-  readback, and a WEL bit still set means the command never ran. All other parts
-  send WRDI and verify status after every erase and program.
 
 The supplied [microsnander](https://github.com/OpenIPC/microsnander/tree/d15a96fcf840f0644ac7945e6a3e759b4c208dd2)
 reference was reviewed for program ordering and raw marker inspection. No large

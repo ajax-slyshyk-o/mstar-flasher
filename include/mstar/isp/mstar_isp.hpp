@@ -43,8 +43,7 @@ public:
 
     /// Sends the "MSTAR" activation string in a single I2C transaction.
     /// If it is NACKed, accept an already active interface only after an
-    /// acknowledged status read returns idle (0xC0), first closing a
-    /// transaction left open (0x80) with 0x12; never retry activation.
+    /// acknowledged status read returns idle (0xC0); never retry activation.
     Result<void> enter();
 
     /// Sends the reset/exit command.
@@ -56,11 +55,8 @@ public:
     ///   write:  0x12
     /// The SPI chip-select is asserted for the whole transaction and
     /// released only by the trailing 0x12.
-    /// Sends 0x12 even if a transfer fails, and repeats a NACKed 0x12 (it only
-    /// releases chip-select); preserves the original error and appends any
-    /// cleanup failure. Payloads are never retried.
-    /// The messages go to I2cMaster::transfer() together, so a transport may
-    /// queue all of them in one USB transaction.
+    /// Attempts 0x12 once even if a transfer fails; preserves the original
+    /// error and appends any cleanup failure. Payloads are never retried.
     Result<void> transaction(
         std::span<const uint8_t> tx,
         std::span<uint8_t> rx
@@ -73,8 +69,6 @@ private:
     std::string debugPortNote_;
 
     Result<void> unlockDebugPort();
-    /// Offers 0x12 until it is accepted, for a bounded time.
-    bool releaseSpi();
 };
 
 } // namespace mstar

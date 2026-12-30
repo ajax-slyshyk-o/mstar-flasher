@@ -12,10 +12,8 @@
 namespace mstar::ftdi {
 
 /// FT2232D-based I2C master: libftdi1 on Linux, batched D2XX transfers with
-/// LibMPSSE initialization elsewhere. Every address/data ACK is checked.
-/// Linux submits each call, including a whole transfer(), as one USB write and
-/// one read, so a NACK is reported after the call has been clocked out. Windows
-/// detects it after completing the current bounded batch.
+/// LibMPSSE initialization elsewhere. Every address/data ACK is checked;
+/// bulk writes detect a NACK after completing the current bounded batch.
 ///
 /// No FT_HANDLE, FT_STATUS or LibMPSSE type ever appears in this header -
 /// they are confined to the Impl defined in ftdi_i2c.cpp.
@@ -37,11 +35,6 @@ public:
         uint8_t address,
         std::span<const uint8_t> tx,
         std::span<uint8_t> rx
-    ) override;
-    I2cTransferResult transfer(
-        uint8_t address,
-        std::span<const I2cMessage> body,
-        std::span<const uint8_t> release
     ) override;
 
 private:

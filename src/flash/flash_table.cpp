@@ -90,9 +90,6 @@ std::vector<FlashPart> makeBuiltinFlashTable() {
             .eccStepSize = 512,
             .eccStrength = 1,
             .eccProfile = NandEccProfile::W25n01gv,
-            // Datasheet Rev. G, section 7.3.4 and the Program Execute and
-            // Block Erase instruction descriptions.
-            .welClearsAfterProgramErase = true,
         },
         // From scripts/r7-04g/cis-gm9-v4.bin, entry "GIGADEVICE
         // GD5F1GM9UEYIGR". 3-byte ID per the SNI record (u8_IDByteCnt=3);
